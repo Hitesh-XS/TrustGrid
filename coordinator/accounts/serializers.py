@@ -1,4 +1,3 @@
-
 from rest_framework import serializers
 
 from .models import Owner
@@ -15,16 +14,12 @@ class WorkerRegistrationSerializer(serializers.Serializer):
         ).exists()
 
         if not owner_exists:
-            raise serializers.ValidationError(
-                "The specified owner does not exist or is inactive."
-            )
+            raise serializers.ValidationError("The specified owner does not exist or is inactive.")
 
         return value
 
     def validate_name(self, value):
         if not value:
-            raise serializers.ValidationError(
-                "Worker name cannot be empty."
-            )
+            raise serializers.ValidationError("Worker name cannot be empty.")
 
         return value

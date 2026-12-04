@@ -1,10 +1,8 @@
-
 import pytest
-from django.contrib.auth import get_user_model
-from rest_framework.test import APIClient
-
 from accounts.models import Owner, Worker
 from accounts.security import hash_api_key
+from django.contrib.auth import get_user_model
+from rest_framework.test import APIClient
 
 
 @pytest.fixture
