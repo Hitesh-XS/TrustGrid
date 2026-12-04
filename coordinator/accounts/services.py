@@ -1,4 +1,3 @@
-
 from .models import Owner, Worker
 from .security import generate_api_key
 
