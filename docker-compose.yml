@@ -10,7 +10,7 @@ services:
       POSTGRES_PASSWORD: trustgrid_dev_password
 
     ports:
-      - "5432:5432"
+      - "15432:5432"
 
     volumes:
       - trustgrid_postgres_data:/var/lib/postgresql/data
@@ -24,7 +24,6 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
-      start_period: 5s
 
 volumes:
   trustgrid_postgres_data:
