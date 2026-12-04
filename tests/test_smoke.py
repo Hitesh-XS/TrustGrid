@@ -1,4 +1,4 @@
-"""Phase 0 smoke tests for the coordinator skeleton."""
+﻿"""Phase 0 smoke tests for the coordinator skeleton."""
 
 import pytest
 from django.apps import apps
@@ -6,10 +6,7 @@ from django.db import connection
 
 
 def test_expected_coordinator_apps_are_registered() -> None:
-    """
-    Verify that all eight TrustGrid applications
-    are registered correctly in Django.
-    """
+    """Verify all eight TrustGrid applications are registered."""
 
     expected_apps = {
         "accounts",
@@ -32,13 +29,10 @@ def test_expected_coordinator_apps_are_registered() -> None:
 
 @pytest.mark.django_db
 def test_postgresql_database_connection() -> None:
-    """
-    Verify that Django can communicate with PostgreSQL.
-    """
+    """Verify Django can communicate with PostgreSQL."""
 
     with connection.cursor() as cursor:
         cursor.execute("SELECT 1")
-
         result = cursor.fetchone()
 
     assert result == (1,)
