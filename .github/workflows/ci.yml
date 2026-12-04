@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+
+  pull_request:
+
+jobs:
+  test:
+
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+
+        env:
+          POSTGRES_DB: trustgrid
+          POSTGRES_USER: trustgrid
+          POSTGRES_PASSWORD: trustgrid_dev_password
+
+        ports:
+          - 5432:5432
+
+        options: >-
+          --health-cmd "pg_isready -U trustgrid -d trustgrid"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      TRUSTGRID_DB_NAME: trustgrid
+      TRUSTGRID_DB_USER: trustgrid
+      TRUSTGRID_DB_PASSWORD: trustgrid_dev_password
+      TRUSTGRID_DB_HOST: 127.0.0.1
+      TRUSTGRID_DB_PORT: 5432
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Ruff lint
+        run: ruff check .
+
+      - name: Ruff format check
+        run: ruff format --check .
+
+      - name: Run tests
+        run: pytest
