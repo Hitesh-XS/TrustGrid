@@ -3,14 +3,14 @@ import pytest
 from rest_framework.exceptions import AuthenticationFailed
 from rest_framework.test import APIRequestFactory
 
-from coordinator.accounts.authentication import WorkerAuthentication
-from coordinator.accounts.models import Owner, Worker
-from coordinator.accounts.security import (
+from accounts.authentication import WorkerAuthentication
+from accounts.models import Owner, Worker
+from accounts.security import (
     extract_key_prefix,
     generate_api_key,
     hash_api_key,
 )
-from coordinator.accounts.services import create_worker
+from accounts.services import create_worker
 
 
 @pytest.fixture
