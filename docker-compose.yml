@@ -5,9 +5,9 @@ services:
     restart: unless-stopped
 
     environment:
-      POSTGRES_DB: ${TRUSTGRID_DB_NAME:-trustgrid}
-      POSTGRES_USER: ${TRUSTGRID_DB_USER:-trustgrid}
-      POSTGRES_PASSWORD: ${TRUSTGRID_DB_PASSWORD:-trustgrid_dev_password}
+      POSTGRES_DB: trustgrid
+      POSTGRES_USER: trustgrid
+      POSTGRES_PASSWORD: trustgrid_dev_password
 
     ports:
       - "5432:5432"
@@ -19,7 +19,7 @@ services:
       test:
         [
           "CMD-SHELL",
-          "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"
+          "pg_isready -U trustgrid -d trustgrid"
         ]
       interval: 5s
       timeout: 5s
