@@ -1,4 +1,4 @@
-﻿"""Phase 0 smoke tests for the coordinator skeleton."""
+"""Phase 0 smoke tests for the coordinator skeleton."""
 
 import pytest
 from django.apps import apps
@@ -19,10 +19,7 @@ def test_expected_coordinator_apps_are_registered() -> None:
         "dashboard",
     }
 
-    installed_app_names = {
-        app_config.label
-        for app_config in apps.get_app_configs()
-    }
+    installed_app_names = {app_config.label for app_config in apps.get_app_configs()}
 
     assert expected_apps.issubset(installed_app_names)
 
