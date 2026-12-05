@@ -5,6 +5,7 @@ from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+
 from accounts.authentication import WorkerAuthentication
 from .services import lease_next_task, submit_task_result
 
