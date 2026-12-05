@@ -1,10 +1,8 @@
-
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from django.db import close_old_connections
-
 from accounts.services import create_worker
+from django.db import close_old_connections
 from jobs.models import Job, Task
 from scheduler.services import lease_next_task
 

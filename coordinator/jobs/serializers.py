@@ -1,7 +1,5 @@
-
-from rest_framework import serializers
-
 from accounts.models import Owner
+from rest_framework import serializers
 
 from .models import Job
 
@@ -32,16 +30,12 @@ class JobCreateSerializer(serializers.Serializer):
     def validate_tasks(self, value):
         for index, payload in enumerate(value):
             if not isinstance(payload, dict):
-                raise serializers.ValidationError(
-                    f"Task {index} input must be a JSON object."
-                )
+                raise serializers.ValidationError(f"Task {index} input must be a JSON object.")
         return value
 
     def validate(self, attrs):
         if not isinstance(attrs.get("metadata", {}), dict):
-            raise serializers.ValidationError(
-                {"metadata": "Metadata must be a JSON object."}
-            )
+            raise serializers.ValidationError({"metadata": "Metadata must be a JSON object."})
         return attrs
 
 

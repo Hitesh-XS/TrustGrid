@@ -5,7 +5,6 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     initial = True
 
     dependencies = [
@@ -100,21 +99,15 @@ class Migration(migrations.Migration):
         ),
         migrations.AddIndex(
             model_name="job",
-            index=models.Index(
-                fields=["owner", "status"], name="jobs_job_owner_i_c7523c_idx"
-            ),
+            index=models.Index(fields=["owner", "status"], name="jobs_job_owner_i_c7523c_idx"),
         ),
         migrations.AddIndex(
             model_name="job",
-            index=models.Index(
-                fields=["created_at"], name="jobs_job_created_1b3a4d_idx"
-            ),
+            index=models.Index(fields=["created_at"], name="jobs_job_created_1b3a4d_idx"),
         ),
         migrations.AddIndex(
             model_name="task",
-            index=models.Index(
-                fields=["status", "created_at"], name="jobs_task_status_23add0_idx"
-            ),
+            index=models.Index(fields=["status", "created_at"], name="jobs_task_status_23add0_idx"),
         ),
         migrations.AddConstraint(
             model_name="task",

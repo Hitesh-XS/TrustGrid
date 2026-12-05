@@ -1,6 +1,4 @@
-
 import pytest
-
 from jobs.models import Job, Task
 from scheduler.models import TaskInstance
 
@@ -65,9 +63,9 @@ def test_wrong_nonce_is_rejected(tg_worker_client, leased_task):
     )
 
     assert response.status_code == 403
-    assert TaskInstance.objects.get(
-        pk=leased_task["instance_id"]
-    ).status == TaskInstance.Status.LEASED
+    assert (
+        TaskInstance.objects.get(pk=leased_task["instance_id"]).status == TaskInstance.Status.LEASED
+    )
 
 
 @pytest.mark.django_db
@@ -87,9 +85,8 @@ def test_duplicate_submission_is_rejected(tg_worker_client, leased_task):
 
 @pytest.mark.django_db
 def test_another_worker_cannot_submit_result(tg_owner, leased_task):
-    from rest_framework.test import APIClient
-
     from accounts.services import create_worker
+    from rest_framework.test import APIClient
 
     _, other_key = create_worker(tg_owner, "Unrelated Worker")
     client = APIClient()

@@ -1,6 +1,4 @@
-
 import pytest
-
 from jobs.models import Job, Task
 from scheduler.models import TaskInstance
 
@@ -83,7 +81,6 @@ def test_expired_lease_can_be_reassigned(
     instance.save(update_fields=["lease_expires_at"])
 
     # Use another worker to demonstrate reassignment.
-    from accounts.models import Worker
     from accounts.services import create_worker
 
     _, other_key = create_worker(tg_worker[0].owner, "Second Worker")

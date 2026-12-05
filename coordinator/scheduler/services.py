@@ -1,4 +1,3 @@
-
 import hashlib
 import secrets
 from datetime import timedelta
@@ -6,8 +5,8 @@ from datetime import timedelta
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
-
 from jobs.models import Job, Task
+
 from .models import TaskInstance
 
 
@@ -143,9 +142,13 @@ def submit_task_result(*, worker, instance_id, nonce, result):
         updated_at=timezone.now(),
     )
 
-    remaining = Task.objects.filter(
-        job_id=instance.task.job_id,
-    ).exclude(status=Task.Status.COMPLETE).exists()
+    remaining = (
+        Task.objects.filter(
+            job_id=instance.task.job_id,
+        )
+        .exclude(status=Task.Status.COMPLETE)
+        .exists()
+    )
 
     if not remaining:
         Job.objects.filter(pk=instance.task.job_id).update(
