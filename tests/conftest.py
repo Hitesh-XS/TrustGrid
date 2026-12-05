@@ -1,9 +1,7 @@
-
 import pytest
-from rest_framework.test import APIClient
-
 from accounts.models import Owner
 from accounts.services import create_worker
+from rest_framework.test import APIClient
 
 
 @pytest.fixture

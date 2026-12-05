@@ -1,6 +1,4 @@
-
 import pytest
-
 from jobs.models import Job, Task
 
 
