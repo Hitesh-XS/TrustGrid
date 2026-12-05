@@ -1,7 +1,7 @@
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "config.settings"
 python_files = ["test_*.py", "*_test.py"]
-pythonpath = ["coordinator"]
+pythonpath = ["coordinator", "."]
 testpaths = ["tests"]
 addopts = "-ra"
 
