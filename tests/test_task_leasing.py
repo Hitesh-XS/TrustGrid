@@ -86,7 +86,7 @@ def test_expired_lease_can_be_reassigned(
     from accounts.models import Worker
     from accounts.services import create_worker
 
-    other_worker, other_key = create_worker(tg_worker[0].owner, "Second Worker")
+    _, other_key = create_worker(tg_worker[0].owner, "Second Worker")
     client = APIClient()
     client.credentials(HTTP_AUTHORIZATION=f"Bearer {other_key}")
 
