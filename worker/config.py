@@ -1,7 +1,6 @@
-
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Mapping
 from urllib.parse import urlparse
 
 
@@ -45,21 +44,13 @@ class WorkerConfig:
         api_key = env.get("TRUSTGRID_WORKER_API_KEY", "")
 
         if not api_key.strip():
-            raise ValueError(
-                "TRUSTGRID_WORKER_API_KEY environment variable is required."
-            )
+            raise ValueError("TRUSTGRID_WORKER_API_KEY environment variable is required.")
 
         try:
-            poll_interval = float(
-                env.get("TRUSTGRID_POLL_INTERVAL_SECONDS", "2")
-            )
-            request_timeout = float(
-                env.get("TRUSTGRID_REQUEST_TIMEOUT_SECONDS", "10")
-            )
+            poll_interval = float(env.get("TRUSTGRID_POLL_INTERVAL_SECONDS", "2"))
+            request_timeout = float(env.get("TRUSTGRID_REQUEST_TIMEOUT_SECONDS", "10"))
         except ValueError as exc:
-            raise ValueError(
-                "Worker timing configuration must contain valid numbers."
-            ) from exc
+            raise ValueError("Worker timing configuration must contain valid numbers.") from exc
 
         return cls(
             coordinator_url=coordinator_url.rstrip("/"),
