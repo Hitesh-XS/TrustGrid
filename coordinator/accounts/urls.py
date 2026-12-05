@@ -9,4 +9,9 @@ urlpatterns = [
         WorkerRegistrationView.as_view(),
         name="worker-register",
     ),
+    path(
+        "admin/workers/",
+        WorkerRegistrationView.as_view(),
+        name="admin-worker-register",
+    ),
 ]
