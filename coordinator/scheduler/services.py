@@ -43,8 +43,12 @@ def lease_next_task(worker):
 
     # Claim one pending task. SKIP LOCKED lets concurrent workers
     # skip tasks already claimed by another transaction.
+
     task = (
-        Task.objects.select_for_update(skip_locked=True)
+        Task.objects.select_for_update(
+            skip_locked=True,
+            of=("self",),
+        )
         .filter(
             status=Task.Status.PENDING,
             job__status__in=[Job.Status.PENDING, Job.Status.ACTIVE],
