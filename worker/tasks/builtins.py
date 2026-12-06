@@ -1,4 +1,3 @@
-
 from typing import Any
 
 from worker.tasks.registry import TaskRegistry
@@ -10,10 +9,7 @@ def add_numbers(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(numbers, list) or not numbers:
         raise ValueError("'numbers' must be a non-empty list.")
 
-    if any(
-        isinstance(number, bool) or not isinstance(number, (int, float))
-        for number in numbers
-    ):
+    if any(isinstance(number, bool) or not isinstance(number, (int, float)) for number in numbers):
         raise ValueError("All numbers must be integers or floats.")
 
     return {
@@ -27,10 +23,7 @@ def multiply_numbers(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(numbers, list) or not numbers:
         raise ValueError("'numbers' must be a non-empty list.")
 
-    if any(
-        isinstance(number, bool) or not isinstance(number, (int, float))
-        for number in numbers
-    ):
+    if any(isinstance(number, bool) or not isinstance(number, (int, float)) for number in numbers):
         raise ValueError("All numbers must be integers or floats.")
 
     result = 1
