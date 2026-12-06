@@ -1,4 +1,3 @@
-
 from collections.abc import Callable
 from typing import Any
 
@@ -21,9 +20,7 @@ class TaskRegistry:
             raise ValueError("Task type cannot be empty.")
 
         if normalized_type in self._tasks:
-            raise ValueError(
-                f"Task type '{normalized_type}' is already registered."
-            )
+            raise ValueError(f"Task type '{normalized_type}' is already registered.")
 
         if not callable(function):
             raise TypeError("Task implementation must be callable.")
@@ -36,9 +33,7 @@ class TaskRegistry:
         try:
             return self._tasks[normalized_type]
         except KeyError as exc:
-            raise ValueError(
-                f"Unsupported task type: '{task_type}'."
-            ) from exc
+            raise ValueError(f"Unsupported task type: '{task_type}'.") from exc
 
     def execute(
         self,
@@ -52,9 +47,7 @@ class TaskRegistry:
         result = function(payload)
 
         if not isinstance(result, dict):
-            raise TypeError(
-                "Task implementation must return a dictionary."
-            )
+            raise TypeError("Task implementation must return a dictionary.")
 
         return result
 
