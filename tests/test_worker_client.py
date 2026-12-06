@@ -1,4 +1,3 @@
-
 import httpx
 import pytest
 
@@ -38,9 +37,7 @@ def test_lease_task_returns_task(config):
 
 
 def test_lease_task_returns_none_when_no_tasks(config):
-    transport = httpx.MockTransport(
-        lambda request: httpx.Response(204)
-    )
+    transport = httpx.MockTransport(lambda request: httpx.Response(204))
 
     with CoordinatorClient(config, transport=transport) as client:
         assert client.lease_task() is None
@@ -51,9 +48,7 @@ def test_submit_result_sends_correct_payload(config):
         assert request.url.path == "/api/worker/tasks/10/submit/"
         assert request.headers["Authorization"] == "Bearer test-worker-key"
 
-        assert request.read() == (
-            b'{"nonce":"test-nonce","result":{"output":42}}'
-        )
+        assert request.read() == (b'{"nonce":"test-nonce","result":{"output":42}}')
 
         return httpx.Response(
             200,
@@ -73,9 +68,7 @@ def test_submit_result_sends_correct_payload(config):
 
 
 def test_http_error_is_propagated(config):
-    transport = httpx.MockTransport(
-        lambda request: httpx.Response(403)
-    )
+    transport = httpx.MockTransport(lambda request: httpx.Response(403))
 
     with CoordinatorClient(config, transport=transport) as client:
         with pytest.raises(httpx.HTTPStatusError):
