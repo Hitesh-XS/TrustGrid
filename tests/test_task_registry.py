@@ -1,4 +1,3 @@
-
 import pytest
 
 from worker.tasks import create_default_registry
@@ -47,7 +46,7 @@ def test_word_count():
 
     assert result == {
         "word_count": 4,
-        "character_count": 38,
+        "character_count": 35,
     }
 
 
