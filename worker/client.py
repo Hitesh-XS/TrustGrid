@@ -1,3 +1,4 @@
+
 from typing import Any
 
 import httpx
@@ -6,7 +7,11 @@ from worker.config import WorkerConfig
 
 
 class CoordinatorClient:
-    def __init__(self, config: WorkerConfig):
+    def __init__(
+        self,
+        config: WorkerConfig,
+        transport: httpx.BaseTransport | None = None,
+    ):
         self.config = config
         self._client = httpx.Client(
             base_url=config.coordinator_url,
@@ -16,6 +21,7 @@ class CoordinatorClient:
                 "Accept": "application/json",
                 "Content-Type": "application/json",
             },
+            transport=transport,
         )
 
     def lease_task(self) -> dict[str, Any] | None:
