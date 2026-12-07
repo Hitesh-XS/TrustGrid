@@ -1,4 +1,3 @@
-
 import logging
 import threading
 
@@ -40,9 +39,11 @@ class WorkerRunner:
         try:
             outcome = self.executor.execute(lease)
         except Exception:
+            instance_id = lease.get("instance_id") if isinstance(lease, dict) else None
+
             logger.exception(
                 "Task execution failed for lease %s.",
-                lease.get("instance_id"),
+                instance_id,
             )
             return False
 
@@ -76,9 +77,7 @@ class WorkerRunner:
             try:
                 self.run_once()
             except httpx.HTTPError:
-                logger.exception(
-                    "Coordinator request failed. Will retry."
-                )
+                logger.exception("Coordinator request failed. Will retry.")
 
             stop_event.wait(self.poll_interval_seconds)
 
