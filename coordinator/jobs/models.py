@@ -21,6 +21,7 @@ class Job(models.Model):
     )
     metadata = models.JSONField(default=dict, blank=True)
     task_count = models.PositiveIntegerField(default=0)
+    replication_factor = models.PositiveSmallIntegerField(default=1)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

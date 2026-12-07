@@ -61,10 +61,7 @@ def _is_json_value(value: Any) -> bool:
         return all(_is_json_value(item) for item in value)
 
     if isinstance(value, dict):
-        return all(
-            isinstance(key, str) and _is_json_value(item)
-            for key, item in value.items()
-        )
+        return all(isinstance(key, str) and _is_json_value(item) for key, item in value.items())
 
     return False
 
@@ -152,9 +149,7 @@ def validate_results(
             raise ValueError("Platform class cannot be empty.")
 
         if submission.worker_id in seen_workers:
-            raise ValueError(
-                f"Worker '{submission.worker_id}' submitted more than once."
-            )
+            raise ValueError(f"Worker '{submission.worker_id}' submitted more than once.")
 
         if not isinstance(submission.result, dict):
             raise ValueError("Worker result must be a dictionary.")
@@ -168,9 +163,7 @@ def validate_results(
     if not submissions:
         return ValidationDecision(status=ValidationStatus.PENDING)
 
-    winning_clusters: list[
-        tuple[str, list[ResultSubmission]]
-    ] = []
+    winning_clusters: list[tuple[str, list[ResultSubmission]]] = []
 
     has_enough_votes_to_dispute = False
 
@@ -221,13 +214,9 @@ def validate_results(
     if len(winning_clusters) == 1:
         platform_class, winning_cluster = winning_clusters[0]
 
-        agreeing_ids = tuple(
-            sorted(submission.worker_id for submission in winning_cluster)
-        )
+        agreeing_ids = tuple(sorted(submission.worker_id for submission in winning_cluster))
 
-        dissenting_ids = tuple(
-            sorted(seen_workers - set(agreeing_ids))
-        )
+        dissenting_ids = tuple(sorted(seen_workers - set(agreeing_ids)))
 
         return ValidationDecision(
             status=ValidationStatus.ACCEPTED,
@@ -237,11 +226,7 @@ def validate_results(
             dissenting_worker_ids=dissenting_ids,
         )
 
-    status = (
-        ValidationStatus.DISPUTED
-        if has_enough_votes_to_dispute
-        else ValidationStatus.PENDING
-    )
+    status = ValidationStatus.DISPUTED if has_enough_votes_to_dispute else ValidationStatus.PENDING
 
     return ValidationDecision(
         status=status,
