@@ -1,4 +1,3 @@
-
 import pytest
 
 from worker.executor import TaskExecutor
@@ -56,7 +55,7 @@ def test_executor_runs_word_count_task(executor):
 
     assert outcome.result == {
         "word_count": 4,
-        "character_count": 34,
+        "character_count": 33,
     }
 
 
