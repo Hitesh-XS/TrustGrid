@@ -96,3 +96,59 @@ def test_expired_lease_can_be_reassigned(
     instance.refresh_from_db()
     assert instance.status == TaskInstance.Status.EXPIRED
     assert second.data["instance_id"] != instance.id
+
+
+@pytest.mark.django_db
+def test_task_can_be_leased_by_multiple_distinct_workers(
+    tg_worker_client,
+    pending_job,
+    tg_worker,
+):
+    from accounts.services import create_worker
+    from rest_framework.test import APIClient
+
+    # This job requires two independent worker executions per task.
+    pending_job.replication_factor = 2
+    pending_job.save(update_fields=["replication_factor"])
+
+    owner = tg_worker[0].owner
+
+    # Register two additional workers.
+    _, second_key = create_worker(owner, "Second Replication Worker")
+    _, third_key = create_worker(owner, "Third Replication Worker")
+
+    second_client = APIClient()
+    second_client.credentials(
+        HTTP_AUTHORIZATION=f"Bearer {second_key}"
+    )
+
+    third_client = APIClient()
+    third_client.credentials(
+        HTTP_AUTHORIZATION=f"Bearer {third_key}"
+    )
+
+    # First worker claims the first task.
+    first = tg_worker_client.post("/api/worker/tasks/lease/")
+
+    # Second worker should be allowed to claim that same task.
+    second = second_client.post("/api/worker/tasks/lease/")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.data["task_id"] == second.data["task_id"]
+
+    # A third worker must not get a third copy of that task.
+    third = third_client.post("/api/worker/tasks/lease/")
+
+    assert third.status_code == 200
+    assert third.data["task_id"] != first.data["task_id"]
+
+    # Confirm that the first task has exactly two instances,
+    # assigned to two different workers.
+    instances = TaskInstance.objects.filter(
+        task_id=first.data["task_id"]
+    )
+
+    assert instances.count() == 2
+    assert instances.values("worker_id").distinct().count() == 2
+

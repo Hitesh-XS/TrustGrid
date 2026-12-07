@@ -31,49 +31,102 @@ def lease_next_task(worker):
         .select_related("task")
     )
 
+    affected_task_ids = set()
+
     for instance in expired_instances:
         instance.status = TaskInstance.Status.EXPIRED
         instance.save(update_fields=["status", "updated_at"])
+        affected_task_ids.add(instance.task_id)
 
-        Task.objects.filter(
-            pk=instance.task_id,
-            status=Task.Status.ACTIVE,
-        ).update(status=Task.Status.PENDING)
+    # A task remains active if it still has another active lease
+    # or a submitted result waiting for validation.
+    for task_id in affected_task_ids:
+        has_remaining_attempt = TaskInstance.objects.filter(
+            task_id=task_id,
+            status__in=[
+                TaskInstance.Status.LEASED,
+                TaskInstance.Status.RUNNING,
+                TaskInstance.Status.SUBMITTED,
+                TaskInstance.Status.VALID,
+            ],
+        ).exists()
 
-    # Claim one pending task. SKIP LOCKED lets concurrent workers
-    # skip tasks already claimed by another transaction.
+        if not has_remaining_attempt:
+            Task.objects.filter(
+                pk=task_id,
+                status=Task.Status.ACTIVE,
+            ).update(status=Task.Status.PENDING)
 
-    task = (
+    # Lock candidate tasks individually. Replication slots are
+    # counted only after the task row has been locked.
+    candidate_tasks = (
         Task.objects.select_for_update(
             skip_locked=True,
             of=("self",),
         )
         .filter(
-            status=Task.Status.PENDING,
-            job__status__in=[Job.Status.PENDING, Job.Status.ACTIVE],
+            status__in=[
+                Task.Status.PENDING,
+                Task.Status.ACTIVE,
+            ],
+            job__status__in=[
+                Job.Status.PENDING,
+                Job.Status.ACTIVE,
+            ],
             job__owner__is_active=True,
         )
+        .select_related("job")
         .order_by("created_at", "id")
-        .first()
     )
 
-    if task is None:
+    selected_task = None
+
+    for task in candidate_tasks:
+        replication_factor = task.job.replication_factor
+
+        # Count attempts that still consume a replication slot.
+        occupied_slots = TaskInstance.objects.filter(
+            task=task,
+            status__in=[
+                TaskInstance.Status.LEASED,
+                TaskInstance.Status.RUNNING,
+                TaskInstance.Status.SUBMITTED,
+                TaskInstance.Status.VALID,
+            ],
+        ).count()
+
+        if occupied_slots >= replication_factor:
+            continue
+
+        # One worker must never execute the same task twice.
+        already_assigned = TaskInstance.objects.filter(
+            task=task,
+            worker=worker,
+        ).exists()
+
+        if already_assigned:
+            continue
+
+        selected_task = task
+        break
+
+    if selected_task is None:
         return None
 
     nonce = secrets.token_urlsafe(32)
     lease_seconds = getattr(settings, "TRUSTGRID_LEASE_SECONDS", 60)
 
     instance = TaskInstance.objects.create(
-        task=task,
+        task=selected_task,
         worker=worker,
         nonce_hash=hash_nonce(nonce),
         lease_expires_at=now + timedelta(seconds=lease_seconds),
     )
 
-    task.status = Task.Status.ACTIVE
-    task.save(update_fields=["status", "updated_at"])
+    selected_task.status = Task.Status.ACTIVE
+    selected_task.save(update_fields=["status", "updated_at"])
 
-    Job.objects.filter(pk=task.job_id).update(
+    Job.objects.filter(pk=selected_task.job_id).update(
         status=Job.Status.ACTIVE,
         updated_at=now,
     )
@@ -82,6 +135,7 @@ def lease_next_task(worker):
     worker.save(update_fields=["last_seen_at", "updated_at"])
 
     return instance, nonce
+
 
 
 @transaction.atomic
