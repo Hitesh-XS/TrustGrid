@@ -1,0 +1,133 @@
+import httpx
+import pytest
+from django.core.wsgi import get_wsgi_application
+
+from accounts.models import Owner
+from accounts.services import create_worker
+from jobs.models import Job, Task
+from jobs.services import create_job
+from scheduler.models import TaskInstance
+from worker.client import CoordinatorClient
+from worker.config import WorkerConfig
+from worker.executor import TaskExecutor
+from worker.runner import WorkerRunner
+
+
+@pytest.fixture
+def integration_setup():
+    owner = Owner.objects.create(
+        name="Integration Test Owner",
+        slug="integration-test-owner",
+    )
+
+    worker, api_key = create_worker(
+        owner=owner,
+        name="Integration Test Worker",
+    )
+
+    job = create_job(
+        owner=owner,
+        name="Integration Test Job",
+        metadata={"source": "pytest"},
+        task_payloads=[
+            {
+                "task_type": "math.add",
+                "numbers": [10, 20, 30],
+            }
+        ],
+    )
+
+    return owner, worker, api_key, job
+
+
+@pytest.mark.django_db(transaction=True)
+def test_worker_completes_real_coordinator_workflow(integration_setup):
+    owner, worker, api_key, job = integration_setup
+
+    task = Task.objects.get(job=job, sequence=0)
+
+    application = get_wsgi_application()
+
+    transport = httpx.WSGITransport(app=application)
+
+    config = WorkerConfig(
+        coordinator_url="http://testserver",
+        api_key=api_key,
+        poll_interval_seconds=0.01,
+        request_timeout_seconds=5,
+    )
+
+    with CoordinatorClient(
+        config,
+        transport=transport,
+    ) as client:
+        runner = WorkerRunner(
+            client=client,
+            executor=TaskExecutor(),
+            poll_interval_seconds=config.poll_interval_seconds,
+        )
+
+        submitted = runner.run_once()
+
+    assert submitted is True
+
+    task.refresh_from_db()
+    job.refresh_from_db()
+    worker.refresh_from_db()
+
+    instance = TaskInstance.objects.get(
+        task=task,
+        worker=worker,
+    )
+
+    assert instance.status == TaskInstance.Status.SUBMITTED
+
+    assert instance.result_payload == {
+        "result": 60,
+    }
+
+    assert instance.submitted_at is not None
+
+    assert task.status == Task.Status.COMPLETE
+    assert job.status == Job.Status.COMPLETE
+
+    assert worker.last_seen_at is not None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_worker_handles_empty_coordinator_queue(integration_setup):
+    owner, worker, api_key, job = integration_setup
+
+    # Complete the only pending task before the worker polls.
+    Task.objects.filter(job=job).update(
+        status=Task.Status.COMPLETE,
+    )
+
+    job.status = Job.Status.COMPLETE
+    job.save(update_fields=["status"])
+
+    application = get_wsgi_application()
+    transport = httpx.WSGITransport(app=application)
+
+    config = WorkerConfig(
+        coordinator_url="http://testserver",
+        api_key=api_key,
+    )
+
+    with CoordinatorClient(
+        config,
+        transport=transport,
+    ) as client:
+        runner = WorkerRunner(
+            client=client,
+            executor=TaskExecutor(),
+            poll_interval_seconds=2,
+        )
+
+        submitted = runner.run_once()
+
+    assert submitted is False
+
+    assert not TaskInstance.objects.filter(
+        worker=worker,
+    ).exists()
