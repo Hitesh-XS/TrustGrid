@@ -38,9 +38,7 @@ def test_two_matching_results_are_accepted():
 
 
 def test_one_result_is_not_enough_for_quorum():
-    decision = validate_results(
-        [submission("worker-1", {"result": 60})]
-    )
+    decision = validate_results([submission("worker-1", {"result": 60})])
 
     assert decision.status == ValidationStatus.PENDING
 
@@ -179,9 +177,7 @@ def test_invalid_result_type_is_rejected():
 
 def test_non_finite_result_is_rejected():
     with pytest.raises(ValueError, match="valid JSON"):
-        validate_results(
-            [submission("worker-1", {"result": float("nan")})]
-        )
+        validate_results([submission("worker-1", {"result": float("nan")})])
 
 
 def test_invalid_quorum_is_rejected():
