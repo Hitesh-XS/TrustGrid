@@ -1,4 +1,3 @@
-
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,11 +26,7 @@ class TaskExecutor:
         nonce = lease.get("nonce")
         task_input = lease.get("input")
 
-        if (
-            isinstance(instance_id, bool)
-            or not isinstance(instance_id, int)
-            or instance_id <= 0
-        ):
+        if isinstance(instance_id, bool) or not isinstance(instance_id, int) or instance_id <= 0:
             raise ValueError("Lease must contain a valid instance_id.")
 
         if not isinstance(nonce, str) or not nonce.strip():
@@ -46,11 +41,7 @@ class TaskExecutor:
             raise ValueError("Task input must contain a valid task_type.")
 
         # Do not modify the original lease payload.
-        payload = {
-            key: value
-            for key, value in task_input.items()
-            if key != "task_type"
-        }
+        payload = {key: value for key, value in task_input.items() if key != "task_type"}
 
         result = self.registry.execute(task_type, payload)
 
