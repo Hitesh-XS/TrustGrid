@@ -1,5 +1,4 @@
 from django.db import models
-from django.db.models import Q
 
 
 class TaskInstance(models.Model):
@@ -38,9 +37,8 @@ class TaskInstance(models.Model):
         ordering = ["-created_at"]
         constraints = [
             models.UniqueConstraint(
-                fields=["task"],
-                condition=Q(status__in=["leased", "running"]),
-                name="one_active_instance_per_task",
+                fields=["task", "worker"],
+                name="unique_worker_per_task",
             ),
         ]
         indexes = [

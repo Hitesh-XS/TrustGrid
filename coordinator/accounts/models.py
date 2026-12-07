@@ -30,6 +30,10 @@ class Worker(models.Model):
         related_name="workers",
     )
     name = models.CharField(max_length=150)
+    platform_class = models.CharField(
+        max_length=50,
+        default="cpu",
+    )
 
     status = models.CharField(
         max_length=20,
