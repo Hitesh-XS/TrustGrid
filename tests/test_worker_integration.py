@@ -80,7 +80,7 @@ def test_worker_completes_real_coordinator_workflow(integration_setup):
         worker=worker,
     )
 
-    assert instance.status == TaskInstance.Status.SUBMITTED
+    assert instance.status == TaskInstance.Status.VALID
 
     assert instance.result_payload == {
         "result": 60,
