@@ -1,6 +1,6 @@
+import math
 from dataclasses import dataclass
 from enum import StrEnum
-import math
 from typing import Any
 
 
@@ -114,7 +114,7 @@ def results_agree(
                 absolute_tolerance=absolute_tolerance,
                 relative_tolerance=relative_tolerance,
             )
-            for left_item, right_item in zip(left, right)
+            for left_item, right_item in zip(left, right, strict=False)
         )
 
     return left == right

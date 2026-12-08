@@ -1,7 +1,6 @@
 from collections.abc import Callable
 from typing import Any
 
-
 TaskFunction = Callable[[dict[str, Any]], dict[str, Any]]
 
 

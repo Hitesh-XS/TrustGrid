@@ -118,14 +118,10 @@ def test_task_can_be_leased_by_multiple_distinct_workers(
     _, third_key = create_worker(owner, "Third Replication Worker")
 
     second_client = APIClient()
-    second_client.credentials(
-        HTTP_AUTHORIZATION=f"Bearer {second_key}"
-    )
+    second_client.credentials(HTTP_AUTHORIZATION=f"Bearer {second_key}")
 
     third_client = APIClient()
-    third_client.credentials(
-        HTTP_AUTHORIZATION=f"Bearer {third_key}"
-    )
+    third_client.credentials(HTTP_AUTHORIZATION=f"Bearer {third_key}")
 
     # First worker claims the first task.
     first = tg_worker_client.post("/api/worker/tasks/lease/")
@@ -145,10 +141,7 @@ def test_task_can_be_leased_by_multiple_distinct_workers(
 
     # Confirm that the first task has exactly two instances,
     # assigned to two different workers.
-    instances = TaskInstance.objects.filter(
-        task_id=first.data["task_id"]
-    )
+    instances = TaskInstance.objects.filter(task_id=first.data["task_id"])
 
     assert instances.count() == 2
     assert instances.values("worker_id").distinct().count() == 2
-
