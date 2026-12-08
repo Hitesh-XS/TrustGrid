@@ -138,16 +138,17 @@ def lease_next_task(worker):
 
 
 
+
 @transaction.atomic
 def submit_task_result(*, worker, instance_id, nonce, result):
     """
+    Store a worker result and evaluate the task's replication quorum.
+
     Returns (instance, error_code).
-    Error codes are returned instead of raised inside the transaction
-    so expiry changes can be committed.
     """
     instance = (
         TaskInstance.objects.select_for_update()
-        .select_related("task", "task__job")
+        .select_related("task", "task__job", "worker")
         .filter(pk=instance_id)
         .first()
     )
@@ -164,23 +165,42 @@ def submit_task_result(*, worker, instance_id, nonce, result):
     ):
         return None, "already_submitted"
 
-    if instance.lease_expires_at <= timezone.now():
+    now = timezone.now()
+
+    if instance.lease_expires_at <= now:
         instance.status = TaskInstance.Status.EXPIRED
         instance.save(update_fields=["status", "updated_at"])
 
-        Task.objects.filter(
-            pk=instance.task_id,
-            status=Task.Status.ACTIVE,
-        ).update(status=Task.Status.PENDING)
+        has_remaining_attempt = TaskInstance.objects.filter(
+            task_id=instance.task_id,
+            status__in=[
+                TaskInstance.Status.LEASED,
+                TaskInstance.Status.RUNNING,
+                TaskInstance.Status.SUBMITTED,
+                TaskInstance.Status.VALID,
+            ],
+        ).exists()
+
+        if not has_remaining_attempt:
+            Task.objects.filter(
+                pk=instance.task_id,
+                status=Task.Status.ACTIVE,
+            ).update(status=Task.Status.PENDING)
 
         return instance, "expired"
 
     if not secrets.compare_digest(instance.nonce_hash, hash_nonce(nonce)):
         return None, "invalid_nonce"
 
+    # Lock the task so concurrent submissions for different replicas
+    # cannot evaluate the same task simultaneously.
+    task = Task.objects.select_for_update().select_related("job").get(
+        pk=instance.task_id
+    )
+
     instance.status = TaskInstance.Status.SUBMITTED
     instance.result_payload = result
-    instance.submitted_at = timezone.now()
+    instance.submitted_at = now
     instance.save(
         update_fields=[
             "status",
@@ -190,27 +210,173 @@ def submit_task_result(*, worker, instance_id, nonce, result):
         ]
     )
 
-    # Single-replica phase: an accepted submission completes the task.
-    Task.objects.filter(pk=instance.task_id).update(
-        status=Task.Status.COMPLETE,
-        updated_at=timezone.now(),
-    )
+    replication_factor = task.job.replication_factor
 
-    remaining = (
-        Task.objects.filter(
-            job_id=instance.task.job_id,
+    # Single-replica jobs retain the original immediate-acceptance behavior.
+    if replication_factor == 1:
+        instance.status = TaskInstance.Status.VALID
+        instance.save(update_fields=["status", "updated_at"])
+
+        TaskValidation.objects.update_or_create(
+            task=task,
+            defaults={
+                "status": TaskValidation.Status.ACCEPTED,
+                "platform_class": instance.worker.platform_class,
+                "accepted_result": result,
+                "agreeing_worker_ids": [str(worker.pk)],
+                "dissenting_worker_ids": [],
+                "evaluated_at": now,
+            },
         )
-        .exclude(status=Task.Status.COMPLETE)
-        .exists()
-    )
+
+        task.status = Task.Status.COMPLETE
+        task.save(update_fields=["status", "updated_at"])
+
+    else:
+        # Collect every submitted result for this task.
+        submitted_instances = list(
+            TaskInstance.objects.filter(
+                task=task,
+                status=TaskInstance.Status.SUBMITTED,
+            )
+            .select_related("worker")
+            .order_by("id")
+        )
+
+        submissions = [
+            ResultSubmission(
+                worker_id=str(item.worker_id),
+                platform_class=item.worker.platform_class,
+                result=item.result_payload,
+            )
+            for item in submitted_instances
+        ]
+
+        # Require at least two agreeing workers for replicated jobs.
+        policy = ValidationPolicy(quorum=2)
+
+        decision = validate_results(
+            submissions,
+            policy=policy,
+        )
+
+        if decision.status == ValidationStatus.ACCEPTED:
+            agreeing_ids = set(decision.agreeing_worker_ids)
+
+            for submitted_instance in submitted_instances:
+                if str(submitted_instance.worker_id) in agreeing_ids:
+                    submitted_instance.status = TaskInstance.Status.VALID
+                else:
+                    submitted_instance.status = TaskInstance.Status.INVALID
+
+                submitted_instance.save(
+                    update_fields=["status", "updated_at"]
+                )
+
+            # No additional replica is needed after acceptance.
+            TaskInstance.objects.filter(
+                task=task,
+                status__in=[
+                    TaskInstance.Status.LEASED,
+                    TaskInstance.Status.RUNNING,
+                ],
+            ).update(
+                status=TaskInstance.Status.ABANDONED,
+                updated_at=now,
+            )
+
+            TaskValidation.objects.update_or_create(
+                task=task,
+                defaults={
+                    "status": TaskValidation.Status.ACCEPTED,
+                    "platform_class": decision.platform_class,
+                    "accepted_result": decision.accepted_result,
+                    "agreeing_worker_ids": list(
+                        decision.agreeing_worker_ids
+                    ),
+                    "dissenting_worker_ids": list(
+                        decision.dissenting_worker_ids
+                    ),
+                    "evaluated_at": now,
+                },
+            )
+
+            task.status = Task.Status.COMPLETE
+            task.save(update_fields=["status", "updated_at"])
+
+        elif len(submitted_instances) >= replication_factor:
+            # All requested replicas have submitted, but no quorum
+            # was reached. This task requires manual investigation.
+            all_worker_ids = sorted(
+                str(item.worker_id) for item in submitted_instances
+            )
+
+            for submitted_instance in submitted_instances:
+                submitted_instance.status = TaskInstance.Status.INVALID
+                submitted_instance.save(
+                    update_fields=["status", "updated_at"]
+                )
+
+            TaskValidation.objects.update_or_create(
+                task=task,
+                defaults={
+                    "status": TaskValidation.Status.DISPUTED,
+                    "platform_class": None,
+                    "accepted_result": None,
+                    "agreeing_worker_ids": [],
+                    "dissenting_worker_ids": all_worker_ids,
+                    "evaluated_at": now,
+                },
+            )
+
+            task.status = Task.Status.FAILED
+            task.save(update_fields=["status", "updated_at"])
+
+        else:
+            # More replicas are needed before making a final decision.
+            TaskValidation.objects.update_or_create(
+                task=task,
+                defaults={
+                    "status": TaskValidation.Status.PENDING,
+                    "platform_class": None,
+                    "accepted_result": None,
+                    "agreeing_worker_ids": [],
+                    "dissenting_worker_ids": list(
+                        decision.dissenting_worker_ids
+                    ),
+                    "evaluated_at": now,
+                },
+            )
+
+    # Update the job only when all its tasks have reached terminal states.
+    remaining = Task.objects.filter(
+        job_id=task.job_id,
+    ).exclude(
+        status__in=[
+            Task.Status.COMPLETE,
+            Task.Status.FAILED,
+        ]
+    ).exists()
 
     if not remaining:
-        Job.objects.filter(pk=instance.task.job_id).update(
-            status=Job.Status.COMPLETE,
-            updated_at=timezone.now(),
+        has_failed_tasks = Task.objects.filter(
+            job_id=task.job_id,
+            status=Task.Status.FAILED,
+        ).exists()
+
+        Job.objects.filter(pk=task.job_id).update(
+            status=(
+                Job.Status.FAILED
+                if has_failed_tasks
+                else Job.Status.COMPLETE
+            ),
+            updated_at=now,
         )
 
-    worker.last_seen_at = timezone.now()
+    worker.last_seen_at = now
     worker.save(update_fields=["last_seen_at", "updated_at"])
 
+    instance.refresh_from_db()
+
     return instance, None
+
