@@ -6,6 +6,8 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from jobs.models import Job, Task
+from validation.engine import ResultSubmission, ValidationPolicy, ValidationStatus, validate_results
+from validation.models import TaskValidation
 
 from .models import TaskInstance
 
@@ -137,8 +139,6 @@ def lease_next_task(worker):
     return instance, nonce
 
 
-
-
 @transaction.atomic
 def submit_task_result(*, worker, instance_id, nonce, result):
     """
@@ -194,9 +194,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
 
     # Lock the task so concurrent submissions for different replicas
     # cannot evaluate the same task simultaneously.
-    task = Task.objects.select_for_update().select_related("job").get(
-        pk=instance.task_id
-    )
+    task = Task.objects.select_for_update().select_related("job").get(pk=instance.task_id)
 
     instance.status = TaskInstance.Status.SUBMITTED
     instance.result_payload = result
@@ -269,9 +267,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                 else:
                     submitted_instance.status = TaskInstance.Status.INVALID
 
-                submitted_instance.save(
-                    update_fields=["status", "updated_at"]
-                )
+                submitted_instance.save(update_fields=["status", "updated_at"])
 
             # No additional replica is needed after acceptance.
             TaskInstance.objects.filter(
@@ -291,12 +287,8 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                     "status": TaskValidation.Status.ACCEPTED,
                     "platform_class": decision.platform_class,
                     "accepted_result": decision.accepted_result,
-                    "agreeing_worker_ids": list(
-                        decision.agreeing_worker_ids
-                    ),
-                    "dissenting_worker_ids": list(
-                        decision.dissenting_worker_ids
-                    ),
+                    "agreeing_worker_ids": list(decision.agreeing_worker_ids),
+                    "dissenting_worker_ids": list(decision.dissenting_worker_ids),
                     "evaluated_at": now,
                 },
             )
@@ -307,15 +299,11 @@ def submit_task_result(*, worker, instance_id, nonce, result):
         elif len(submitted_instances) >= replication_factor:
             # All requested replicas have submitted, but no quorum
             # was reached. This task requires manual investigation.
-            all_worker_ids = sorted(
-                str(item.worker_id) for item in submitted_instances
-            )
+            all_worker_ids = sorted(str(item.worker_id) for item in submitted_instances)
 
             for submitted_instance in submitted_instances:
                 submitted_instance.status = TaskInstance.Status.INVALID
-                submitted_instance.save(
-                    update_fields=["status", "updated_at"]
-                )
+                submitted_instance.save(update_fields=["status", "updated_at"])
 
             TaskValidation.objects.update_or_create(
                 task=task,
@@ -341,22 +329,24 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                     "platform_class": None,
                     "accepted_result": None,
                     "agreeing_worker_ids": [],
-                    "dissenting_worker_ids": list(
-                        decision.dissenting_worker_ids
-                    ),
+                    "dissenting_worker_ids": list(decision.dissenting_worker_ids),
                     "evaluated_at": now,
                 },
             )
 
     # Update the job only when all its tasks have reached terminal states.
-    remaining = Task.objects.filter(
-        job_id=task.job_id,
-    ).exclude(
-        status__in=[
-            Task.Status.COMPLETE,
-            Task.Status.FAILED,
-        ]
-    ).exists()
+    remaining = (
+        Task.objects.filter(
+            job_id=task.job_id,
+        )
+        .exclude(
+            status__in=[
+                Task.Status.COMPLETE,
+                Task.Status.FAILED,
+            ]
+        )
+        .exists()
+    )
 
     if not remaining:
         has_failed_tasks = Task.objects.filter(
@@ -365,11 +355,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
         ).exists()
 
         Job.objects.filter(pk=task.job_id).update(
-            status=(
-                Job.Status.FAILED
-                if has_failed_tasks
-                else Job.Status.COMPLETE
-            ),
+            status=(Job.Status.FAILED if has_failed_tasks else Job.Status.COMPLETE),
             updated_at=now,
         )
 
@@ -379,4 +365,3 @@ def submit_task_result(*, worker, instance_id, nonce, result):
     instance.refresh_from_db()
 
     return instance, None
-
