@@ -1,12 +1,12 @@
 import httpx
 import pytest
-from django.core.wsgi import get_wsgi_application
-
 from accounts.models import Owner
 from accounts.services import create_worker
+from django.core.wsgi import get_wsgi_application
 from jobs.models import Job, Task
 from jobs.services import create_job
 from scheduler.models import TaskInstance
+
 from worker.client import CoordinatorClient
 from worker.config import WorkerConfig
 from worker.executor import TaskExecutor
