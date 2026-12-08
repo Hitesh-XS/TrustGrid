@@ -45,7 +45,7 @@ def test_worker_can_submit_result(tg_worker_client, leased_task):
     task = Task.objects.get(pk=leased_task["task"].id)
     job = Job.objects.get(pk=leased_task["job"].id)
 
-    assert instance.status == TaskInstance.Status.SUBMITTED
+    assert instance.status == TaskInstance.Status.VALID
     assert instance.result_payload == {"value": 30}
     assert task.status == Task.Status.COMPLETE
     assert job.status == Job.Status.COMPLETE
