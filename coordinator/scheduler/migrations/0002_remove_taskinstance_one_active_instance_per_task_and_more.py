@@ -4,7 +4,6 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
         ("accounts", "0002_worker_platform_class"),
         ("jobs", "0002_job_replication_factor"),

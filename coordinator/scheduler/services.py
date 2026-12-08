@@ -61,12 +61,10 @@ def lease_next_task(worker):
 
     # Lock candidate tasks individually. Replication slots are
     # counted only after the task row has been locked.
-    candidate_tasks = (
-        Task.objects.select_for_update(
-            skip_locked=True,
-            of=("self",),
-        )
-        .filter(
+    selected_task = None
+
+    candidate_task_ids = (
+        Task.objects.filter(
             status__in=[
                 Task.Status.PENDING,
                 Task.Status.ACTIVE,
@@ -77,16 +75,26 @@ def lease_next_task(worker):
             ],
             job__owner__is_active=True,
         )
-        .select_related("job")
         .order_by("created_at", "id")
+        .values_list("id", flat=True)
     )
 
-    selected_task = None
+    for task_id in candidate_task_ids:
+        task = (
+            Task.objects.select_for_update(
+                skip_locked=True,
+                of=("self",),
+            )
+            .select_related("job")
+            .filter(pk=task_id)
+            .first()
+        )
 
-    for task in candidate_tasks:
+        if task is None:
+            continue
+
         replication_factor = task.job.replication_factor
 
-        # Count attempts that still consume a replication slot.
         occupied_slots = TaskInstance.objects.filter(
             task=task,
             status__in=[
@@ -100,7 +108,6 @@ def lease_next_task(worker):
         if occupied_slots >= replication_factor:
             continue
 
-        # One worker must never execute the same task twice.
         already_assigned = TaskInstance.objects.filter(
             task=task,
             worker=worker,

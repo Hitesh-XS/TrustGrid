@@ -1,5 +1,4 @@
 import pytest
-
 from validation.engine import (
     ResultSubmission,
     ValidationPolicy,
