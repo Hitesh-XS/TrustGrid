@@ -1,4 +1,3 @@
-
 from django.db import models
 from django.db.models import Q
 
@@ -58,7 +57,4 @@ class CreditTransaction(models.Model):
         ]
 
     def __str__(self):
-        return (
-            f"{self.amount} credits for worker "
-            f"{self.worker_id}, task {self.task_id}"
-        )
+        return f"{self.amount} credits for worker {self.worker_id}, task {self.task_id}"
