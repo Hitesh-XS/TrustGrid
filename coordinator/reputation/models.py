@@ -51,7 +51,4 @@ class ReputationEvent(models.Model):
         ordering = ["-created_at"]
 
     def __str__(self):
-        return (
-            f"Worker {self.worker_id}: "
-            f"{self.outcome} ({self.score_delta:+d})"
-        )
+        return f"Worker {self.worker_id}: {self.outcome} ({self.score_delta:+d})"
