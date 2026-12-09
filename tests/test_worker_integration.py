@@ -133,7 +133,7 @@ def test_worker_handles_empty_coordinator_queue(integration_setup):
     ).exists()
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_worker_heartbeat_updates_last_seen_at(integration_setup):
     owner, worker, api_key, job = integration_setup
 
