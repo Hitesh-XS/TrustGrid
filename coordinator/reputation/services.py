@@ -1,4 +1,4 @@
-from django.db import IntegrityError, transaction
+from django.db import transaction
 
 from .models import ReputationEvent, WorkerReputation
 
@@ -17,12 +17,8 @@ def record_task_outcome(*, worker, task_instance, accepted):
     if task_instance.worker_id != worker.pk:
         raise ValueError("Task execution does not belong to this worker.")
 
-    if isinstance(accepted, bool) is False:
+    if not isinstance(accepted, bool):
         raise ValueError("Accepted must be a boolean.")
-
-    if ReputationEvent.objects.filter(task_instance=task_instance).exists():
-        reputation = WorkerReputation.objects.get(worker=worker)
-        return reputation, False
 
     reputation, _ = WorkerReputation.objects.get_or_create(
         worker=worker,
@@ -31,6 +27,10 @@ def record_task_outcome(*, worker, task_instance, accepted):
     reputation = WorkerReputation.objects.select_for_update().get(
         pk=reputation.pk,
     )
+
+    # Recheck after acquiring the lock to prevent duplicate updates.
+    if ReputationEvent.objects.filter(task_instance=task_instance).exists():
+        return reputation, False
 
     score_delta = ACCEPTED_REWARD if accepted else -REJECTED_PENALTY
     outcome = ReputationEvent.Outcome.ACCEPTED if accepted else ReputationEvent.Outcome.REJECTED
@@ -42,17 +42,13 @@ def record_task_outcome(*, worker, task_instance, accepted):
     else:
         reputation.rejected_tasks += 1
 
-    try:
-        ReputationEvent.objects.create(
-            worker=worker,
-            task_instance=task_instance,
-            outcome=outcome,
-            score_delta=score_delta,
-        )
-    except IntegrityError:
-        # A concurrent transaction already recorded this execution.
-        reputation.refresh_from_db()
-        return reputation, False
+    # Event and score update commit or roll back together.
+    ReputationEvent.objects.create(
+        worker=worker,
+        task_instance=task_instance,
+        outcome=outcome,
+        score_delta=score_delta,
+    )
 
     reputation.save(
         update_fields=[

@@ -1,0 +1,175 @@
+import pytest
+from django.utils import timezone
+from jobs.models import Job, Task
+from reputation.models import ReputationEvent, WorkerReputation
+from reputation.services import record_task_outcome
+from scheduler.models import TaskInstance
+
+
+@pytest.fixture
+def reputation_execution(tg_owner, tg_worker):
+    worker, _ = tg_worker
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Reputation Test Job",
+        task_count=1,
+    )
+
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"operation": "add", "values": [2, 3]},
+        status=Task.Status.COMPLETE,
+    )
+
+    instance = TaskInstance.objects.create(
+        task=task,
+        worker=worker,
+        status=TaskInstance.Status.VALID,
+        nonce_hash="b" * 64,
+        lease_expires_at=timezone.now(),
+        result_payload={"value": 5},
+    )
+
+    return worker, task, instance
+
+
+@pytest.mark.django_db
+def test_accepted_execution_increases_reputation(reputation_execution):
+    worker, _, instance = reputation_execution
+
+    reputation, created = record_task_outcome(
+        worker=worker,
+        task_instance=instance,
+        accepted=True,
+    )
+
+    assert created is True
+    assert reputation.score == 101
+    assert reputation.accepted_tasks == 1
+    assert reputation.rejected_tasks == 0
+
+    event = ReputationEvent.objects.get(task_instance=instance)
+    assert event.outcome == ReputationEvent.Outcome.ACCEPTED
+    assert event.score_delta == 1
+
+
+@pytest.mark.django_db
+def test_rejected_execution_decreases_reputation(reputation_execution):
+    worker, _, instance = reputation_execution
+
+    reputation, created = record_task_outcome(
+        worker=worker,
+        task_instance=instance,
+        accepted=False,
+    )
+
+    assert created is True
+    assert reputation.score == 95
+    assert reputation.accepted_tasks == 0
+    assert reputation.rejected_tasks == 1
+
+    event = ReputationEvent.objects.get(task_instance=instance)
+    assert event.outcome == ReputationEvent.Outcome.REJECTED
+    assert event.score_delta == -5
+
+
+@pytest.mark.django_db
+def test_duplicate_outcome_does_not_change_reputation_again(
+    reputation_execution,
+):
+    worker, _, instance = reputation_execution
+
+    first, first_created = record_task_outcome(
+        worker=worker,
+        task_instance=instance,
+        accepted=True,
+    )
+
+    second, second_created = record_task_outcome(
+        worker=worker,
+        task_instance=instance,
+        accepted=False,
+    )
+
+    assert first_created is True
+    assert second_created is False
+    assert first.pk == second.pk
+    assert second.score == 101
+    assert second.accepted_tasks == 1
+    assert second.rejected_tasks == 0
+    assert ReputationEvent.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_reputation_score_cannot_exceed_1000(reputation_execution):
+    worker, _, instance = reputation_execution
+
+    WorkerReputation.objects.create(
+        worker=worker,
+        score=1000,
+    )
+
+    reputation, _ = record_task_outcome(
+        worker=worker,
+        task_instance=instance,
+        accepted=True,
+    )
+
+    assert reputation.score == 1000
+
+
+@pytest.mark.django_db
+def test_reputation_score_cannot_drop_below_zero(reputation_execution):
+    worker, _, instance = reputation_execution
+
+    WorkerReputation.objects.create(
+        worker=worker,
+        score=0,
+    )
+
+    reputation, _ = record_task_outcome(
+        worker=worker,
+        task_instance=instance,
+        accepted=False,
+    )
+
+    assert reputation.score == 0
+
+
+@pytest.mark.django_db
+def test_another_worker_cannot_record_execution_outcome(
+    reputation_execution,
+    tg_owner,
+):
+    from accounts.services import create_worker
+
+    _, _, instance = reputation_execution
+    other_worker, _ = create_worker(tg_owner, "Unrelated Reputation Worker")
+
+    with pytest.raises(ValueError, match="does not belong"):
+        record_task_outcome(
+            worker=other_worker,
+            task_instance=instance,
+            accepted=True,
+        )
+
+    assert WorkerReputation.objects.count() == 0
+    assert ReputationEvent.objects.count() == 0
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("accepted", [1, 0, "true", None])
+def test_non_boolean_outcome_is_rejected(reputation_execution, accepted):
+    worker, _, instance = reputation_execution
+
+    with pytest.raises(ValueError, match="must be a boolean"):
+        record_task_outcome(
+            worker=worker,
+            task_instance=instance,
+            accepted=accepted,
+        )
+
+    assert WorkerReputation.objects.count() == 0
+    assert ReputationEvent.objects.count() == 0
