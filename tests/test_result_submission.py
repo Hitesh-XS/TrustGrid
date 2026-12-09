@@ -160,7 +160,6 @@ def test_successful_submission_automatically_awards_credits(
     assert entry.task_instance_id == leased_task["instance_id"]
 
 
-
 @pytest.mark.django_db
 def test_replicated_task_rewards_only_workers_in_accepted_quorum(
     tg_owner,
