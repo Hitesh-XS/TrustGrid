@@ -1,3 +1,4 @@
+import threading
 from types import SimpleNamespace
 
 import httpx
@@ -10,6 +11,7 @@ class FakeCoordinatorClient:
     def __init__(self, lease=None):
         self.lease = lease
         self.submitted = []
+        self.heartbeats = 0
 
     def lease_task(self):
         return self.lease
@@ -23,6 +25,10 @@ class FakeCoordinatorClient:
             }
         )
         return {"status": "submitted"}
+
+    def heartbeat(self):
+        self.heartbeats += 1
+        return {"status": "ok"}
 
 
 class FakeExecutor:
@@ -115,12 +121,16 @@ def test_runner_rejects_non_positive_poll_interval():
 
 
 def test_runner_retries_after_http_error():
+    stop_event = threading.Event()
+
     class FailingClient:
         def __init__(self):
             self.calls = 0
 
         def lease_task(self):
             self.calls += 1
+            stop_event.set()
+
             raise httpx.ConnectError(
                 "Coordinator unavailable",
                 request=httpx.Request(
@@ -129,23 +139,99 @@ def test_runner_retries_after_http_error():
                 ),
             )
 
-    class StopAfterOneWait:
-        def __init__(self):
-            self.stopped = False
-
-        def is_set(self):
-            return self.stopped
-
-        def wait(self, timeout):
-            self.stopped = True
-            return True
-
     client = FailingClient()
     executor = FakeExecutor()
     runner = WorkerRunner(client, executor, 0.01)
-    stop_event = StopAfterOneWait()
 
     runner.run_forever(stop_event=stop_event)
 
     assert client.calls == 1
     assert executor.executed == []
+
+
+def test_runner_rejects_non_positive_heartbeat_interval():
+    client = FakeCoordinatorClient()
+    executor = FakeExecutor()
+
+    with pytest.raises(ValueError, match="Heartbeat interval"):
+        WorkerRunner(
+            client,
+            executor,
+            poll_interval_seconds=2,
+            heartbeat_interval_seconds=0,
+        )
+
+
+def test_run_once_does_not_send_heartbeat(lease, outcome):
+    client = FakeCoordinatorClient(lease)
+    executor = FakeExecutor(outcome)
+
+    runner = WorkerRunner(client, executor, poll_interval_seconds=2)
+
+    runner.run_once()
+
+    assert client.heartbeats == 0
+
+
+def test_heartbeat_loop_sends_periodic_heartbeats():
+    client = FakeCoordinatorClient()
+    executor = FakeExecutor()
+    runner = WorkerRunner(
+        client,
+        executor,
+        poll_interval_seconds=2,
+        heartbeat_interval_seconds=0.01,
+    )
+
+    stop_event = threading.Event()
+    heartbeat_thread = threading.Thread(
+        target=runner._heartbeat_loop,
+        args=(stop_event,),
+    )
+
+    heartbeat_thread.start()
+    stop_event.wait(0.055)
+    stop_event.set()
+    heartbeat_thread.join(timeout=1)
+
+    assert not heartbeat_thread.is_alive()
+    assert client.heartbeats >= 2
+
+
+def test_heartbeat_failure_does_not_stop_heartbeat_loop():
+    class FailingHeartbeatClient(FakeCoordinatorClient):
+        def heartbeat(self):
+            self.heartbeats += 1
+
+            if self.heartbeats == 1:
+                raise httpx.ConnectError(
+                    "Coordinator unavailable",
+                    request=httpx.Request(
+                        "POST",
+                        "http://coordinator.test/api/worker/heartbeat/",
+                    ),
+                )
+
+            return {"status": "ok"}
+
+    client = FailingHeartbeatClient()
+    runner = WorkerRunner(
+        client,
+        FakeExecutor(),
+        poll_interval_seconds=2,
+        heartbeat_interval_seconds=0.01,
+    )
+
+    stop_event = threading.Event()
+    heartbeat_thread = threading.Thread(
+        target=runner._heartbeat_loop,
+        args=(stop_event,),
+    )
+
+    heartbeat_thread.start()
+    stop_event.wait(0.055)
+    stop_event.set()
+    heartbeat_thread.join(timeout=1)
+
+    assert not heartbeat_thread.is_alive()
+    assert client.heartbeats >= 2

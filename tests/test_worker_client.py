@@ -73,3 +73,26 @@ def test_http_error_is_propagated(config):
     with CoordinatorClient(config, transport=transport) as client:
         with pytest.raises(httpx.HTTPStatusError):
             client.lease_task()
+
+
+def test_heartbeat_sends_authenticated_request(config):
+    def handler(request):
+        assert request.url.path == "/api/worker/heartbeat/"
+        assert request.method == "POST"
+        assert request.headers["Authorization"] == "Bearer test-worker-key"
+
+        return httpx.Response(
+            200,
+            json={
+                "status": "ok",
+                "last_seen_at": "2026-12-09T12:00:00+00:00",
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+
+    with CoordinatorClient(config, transport=transport) as client:
+        result = client.heartbeat()
+
+    assert result["status"] == "ok"
+    assert result["last_seen_at"] is not None

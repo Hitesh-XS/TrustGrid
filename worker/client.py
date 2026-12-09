@@ -32,6 +32,11 @@ class CoordinatorClient:
         response.raise_for_status()
         return response.json()
 
+    def heartbeat(self) -> dict[str, Any]:
+        response = self._client.post("/api/worker/heartbeat/")
+        response.raise_for_status()
+        return response.json()
+
     def submit_result(
         self,
         instance_id: int,

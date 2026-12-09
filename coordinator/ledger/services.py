@@ -1,7 +1,6 @@
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Sum
-
 from scheduler.models import TaskInstance
 from validation.models import TaskValidation
 
