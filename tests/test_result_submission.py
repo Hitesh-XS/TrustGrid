@@ -4,6 +4,7 @@ from scheduler.models import TaskInstance
 from ledger.models import CreditTransaction
 from ledger.services import get_worker_credit_balance
 
+
 @pytest.fixture
 def leased_task(tg_worker_client, tg_owner):
     job = Job.objects.create(
