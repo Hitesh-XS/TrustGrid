@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+import threading
 
 from worker.runner import WorkerRunner
 
@@ -154,3 +155,91 @@ def test_runner_retries_after_http_error():
 
     assert client.calls == 1
     assert executor.executed == []
+
+
+def test_runner_rejects_non_positive_heartbeat_interval():
+    client = FakeCoordinatorClient()
+    executor = FakeExecutor()
+
+    with pytest.raises(ValueError, match="Heartbeat interval"):
+        WorkerRunner(
+            client,
+            executor,
+            poll_interval_seconds=2,
+            heartbeat_interval_seconds=0,
+        )
+
+
+def test_run_once_does_not_send_heartbeat(lease, outcome):
+    client = FakeCoordinatorClient(lease)
+    executor = FakeExecutor(outcome)
+
+    runner = WorkerRunner(client, executor, poll_interval_seconds=2)
+
+    runner.run_once()
+
+    assert client.heartbeats == 0
+
+
+def test_heartbeat_loop_sends_periodic_heartbeats():
+    client = FakeCoordinatorClient()
+    executor = FakeExecutor()
+    runner = WorkerRunner(
+        client,
+        executor,
+        poll_interval_seconds=2,
+        heartbeat_interval_seconds=0.01,
+    )
+
+    stop_event = threading.Event()
+    heartbeat_thread = threading.Thread(
+        target=runner._heartbeat_loop,
+        args=(stop_event,),
+    )
+
+    heartbeat_thread.start()
+    stop_event.wait(0.055)
+    stop_event.set()
+    heartbeat_thread.join(timeout=1)
+
+    assert not heartbeat_thread.is_alive()
+    assert client.heartbeats >= 2
+
+
+def test_heartbeat_failure_does_not_stop_heartbeat_loop():
+    class FailingHeartbeatClient(FakeCoordinatorClient):
+        def heartbeat(self):
+            self.heartbeats += 1
+
+            if self.heartbeats == 1:
+                raise httpx.ConnectError(
+                    "Coordinator unavailable",
+                    request=httpx.Request(
+                        "POST",
+                        "http://coordinator.test/api/worker/heartbeat/",
+                    ),
+                )
+
+            return {"status": "ok"}
+
+    client = FailingHeartbeatClient()
+    runner = WorkerRunner(
+        client,
+        FakeExecutor(),
+        poll_interval_seconds=2,
+        heartbeat_interval_seconds=0.01,
+    )
+
+    stop_event = threading.Event()
+    heartbeat_thread = threading.Thread(
+        target=runner._heartbeat_loop,
+        args=(stop_event,),
+    )
+
+    heartbeat_thread.start()
+    stop_event.wait(0.055)
+    stop_event.set()
+    heartbeat_thread.join(timeout=1)
+
+    assert not heartbeat_thread.is_alive()
+    assert client.heartbeats >= 2
