@@ -90,3 +90,36 @@ class WorkerResultView(APIView):
             },
             status=status.HTTP_200_OK,
         )
+
+class WorkerHeartbeatView(APIView):
+    authentication_classes = [WorkerAuthentication]
+    permission_classes = [IsWorkerAuthenticated]
+
+    def post(self, request):
+        from accounts.models import Worker
+        from django.utils import timezone
+
+        now = timezone.now()
+
+        updated = Worker.objects.filter(
+            pk=request.user.pk,
+            status=Worker.Status.ACTIVE,
+            owner__is_active=True,
+        ).update(
+            last_seen_at=now,
+            updated_at=now,
+        )
+
+        if not updated:
+            return Response(
+                {"detail": "Worker is not active."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        return Response(
+            {
+                "status": "ok",
+                "last_seen_at": now.isoformat(),
+            },
+            status=status.HTTP_200_OK,
+        )
