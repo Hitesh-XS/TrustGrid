@@ -1,7 +1,8 @@
 import pytest
 from jobs.models import Job, Task
 from scheduler.models import TaskInstance
-
+from ledger.models import CreditTransaction
+from ledger.services import get_worker_credit_balance
 
 @pytest.fixture
 def leased_task(tg_worker_client, tg_owner):
@@ -127,3 +128,32 @@ def test_expired_result_is_rejected(tg_worker_client, leased_task):
     instance.refresh_from_db()
     assert instance.status == TaskInstance.Status.EXPIRED
     assert Task.objects.get(pk=leased_task["task"].id).status == Task.Status.PENDING
+
+
+@pytest.mark.django_db
+def test_successful_submission_automatically_awards_credits(
+    tg_worker,
+    tg_worker_client,
+    leased_task,
+):
+    worker, _ = tg_worker
+
+    response = tg_worker_client.post(
+        f"/api/worker/tasks/{leased_task['instance_id']}/submit/",
+        {
+            "nonce": leased_task["nonce"],
+            "result": {"value": 30},
+        },
+        format="json",
+    )
+
+    assert response.status_code == 200
+    assert get_worker_credit_balance(worker) == 10
+
+    entry = CreditTransaction.objects.get(
+        task_id=leased_task["task"].id,
+        worker=worker,
+    )
+
+    assert entry.amount == 10
+    assert entry.task_instance_id == leased_task["instance_id"]

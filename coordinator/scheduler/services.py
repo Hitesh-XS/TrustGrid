@@ -6,6 +6,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from jobs.models import Job, Task
+from ledger.services import award_task_reward
 from validation.engine import ResultSubmission, ValidationPolicy, ValidationStatus, validate_results
 from validation.models import TaskValidation
 
@@ -234,6 +235,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
             },
         )
 
+        award_task_reward(task_instance=instance)
         task.status = Task.Status.COMPLETE
         task.save(update_fields=["status", "updated_at"])
 
@@ -299,6 +301,10 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                     "evaluated_at": now,
                 },
             )
+            # Reward only workers whose results reached the accepted quorum.
+            for submitted_instance in submitted_instances:
+                if submitted_instance.status == TaskInstance.Status.VALID:
+                    award_task_reward(task_instance=submitted_instance)
 
             task.status = Task.Status.COMPLETE
             task.save(update_fields=["status", "updated_at"])
