@@ -1,6 +1,5 @@
 import pytest
 from django.utils import timezone
-
 from jobs.models import Job, Task
 from ledger.models import CreditTransaction
 from ledger.services import award_task_reward, get_worker_credit_balance
