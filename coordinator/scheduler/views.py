@@ -91,6 +91,7 @@ class WorkerResultView(APIView):
             status=status.HTTP_200_OK,
         )
 
+
 class WorkerHeartbeatView(APIView):
     authentication_classes = [WorkerAuthentication]
     permission_classes = [IsWorkerAuthenticated]

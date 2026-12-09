@@ -75,7 +75,6 @@ def test_http_error_is_propagated(config):
             client.lease_task()
 
 
-
 def test_heartbeat_sends_authenticated_request(config):
     def handler(request):
         assert request.url.path == "/api/worker/heartbeat/"
