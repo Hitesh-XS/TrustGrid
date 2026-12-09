@@ -158,3 +158,91 @@ def test_successful_submission_automatically_awards_credits(
 
     assert entry.amount == 10
     assert entry.task_instance_id == leased_task["instance_id"]
+
+
+
+@pytest.mark.django_db
+def test_replicated_task_rewards_only_workers_in_accepted_quorum(
+    tg_owner,
+    tg_worker,
+    tg_worker_client,
+):
+    from accounts.services import create_worker
+    from rest_framework.test import APIClient
+
+    worker1, _ = tg_worker
+
+    # Create two additional workers.
+    worker2, key2 = create_worker(tg_owner, "Replication Worker 2")
+    worker3, key3 = create_worker(tg_owner, "Replication Worker 3")
+
+    client2 = APIClient()
+    client2.credentials(HTTP_AUTHORIZATION=f"Bearer {key2}")
+
+    client3 = APIClient()
+    client3.credentials(HTTP_AUTHORIZATION=f"Bearer {key3}")
+
+    # Create a job requiring three independent executions.
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Replicated Reward Test",
+        task_count=1,
+        replication_factor=3,
+    )
+
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"operation": "add", "values": [10, 20]},
+    )
+
+    # All three workers lease the same task.
+    clients = [tg_worker_client, client2, client3]
+    leases = []
+
+    for client in clients:
+        response = client.post("/api/worker/tasks/lease/")
+        assert response.status_code == 200
+        assert response.data["task_id"] == task.id
+        leases.append(response.data)
+
+    # Workers 1 and 3 agree. Worker 2 disagrees.
+    results = [
+        {"value": 30},
+        {"value": 50},
+        {"value": 30},
+    ]
+
+    for client, lease, result in zip(clients, leases, results):
+        response = client.post(
+            f"/api/worker/tasks/{lease['instance_id']}/submit/",
+            {
+                "nonce": lease["nonce"],
+                "result": result,
+            },
+            format="json",
+        )
+        assert response.status_code == 200
+
+    # Refresh task and job.
+    task.refresh_from_db()
+    job.refresh_from_db()
+
+    assert task.status == Task.Status.COMPLETE
+    assert job.status == Job.Status.COMPLETE
+
+    # Check execution statuses.
+    instance1 = TaskInstance.objects.get(pk=leases[0]["instance_id"])
+    instance2 = TaskInstance.objects.get(pk=leases[1]["instance_id"])
+    instance3 = TaskInstance.objects.get(pk=leases[2]["instance_id"])
+
+    assert instance1.status == TaskInstance.Status.VALID
+    assert instance2.status == TaskInstance.Status.INVALID
+    assert instance3.status == TaskInstance.Status.VALID
+
+    # Only workers in the accepted quorum receive credits.
+    assert get_worker_credit_balance(worker1) == 10
+    assert get_worker_credit_balance(worker2) == 0
+    assert get_worker_credit_balance(worker3) == 10
+
+    assert CreditTransaction.objects.filter(task=task).count() == 2
