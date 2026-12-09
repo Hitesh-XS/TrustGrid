@@ -1,8 +1,9 @@
 import pytest
 from jobs.models import Job, Task
-from scheduler.models import TaskInstance
 from ledger.models import CreditTransaction
 from ledger.services import get_worker_credit_balance
+from reputation.models import WorkerReputation
+from scheduler.models import TaskInstance
 
 
 @pytest.fixture
@@ -158,6 +159,11 @@ def test_successful_submission_automatically_awards_credits(
 
     assert entry.amount == 10
     assert entry.task_instance_id == leased_task["instance_id"]
+    reputation = WorkerReputation.objects.get(worker=worker)
+
+    assert reputation.score == 101
+    assert reputation.accepted_tasks == 1
+    assert reputation.rejected_tasks == 0
 
 
 @pytest.mark.django_db
@@ -212,7 +218,7 @@ def test_replicated_task_rewards_only_workers_in_accepted_quorum(
         {"value": 30},
     ]
 
-    for client, lease, result in zip(clients, leases, results):
+    for client, lease, result in zip(clients, leases, results, strict=True):
         response = client.post(
             f"/api/worker/tasks/{lease['instance_id']}/submit/",
             {
@@ -245,3 +251,21 @@ def test_replicated_task_rewards_only_workers_in_accepted_quorum(
     assert get_worker_credit_balance(worker3) == 10
 
     assert CreditTransaction.objects.filter(task=task).count() == 2
+    # Agreeing workers gain reputation.
+    reputation1 = WorkerReputation.objects.get(worker=worker1)
+    reputation3 = WorkerReputation.objects.get(worker=worker3)
+
+    assert reputation1.score == 101
+    assert reputation1.accepted_tasks == 1
+    assert reputation1.rejected_tasks == 0
+
+    assert reputation3.score == 101
+    assert reputation3.accepted_tasks == 1
+    assert reputation3.rejected_tasks == 0
+
+    # The verified dissenting worker loses reputation.
+    reputation2 = WorkerReputation.objects.get(worker=worker2)
+
+    assert reputation2.score == 95
+    assert reputation2.accepted_tasks == 0
+    assert reputation2.rejected_tasks == 1
