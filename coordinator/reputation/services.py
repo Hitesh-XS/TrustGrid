@@ -1,10 +1,6 @@
 from django.db import transaction
-from django.db.models import F
-
-from accounts.models import Worker
 
 from .models import WorkerReputation
-
 
 ACCEPTED_REWARD = 1
 REJECTED_PENALTY = 5
