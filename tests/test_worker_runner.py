@@ -1,8 +1,8 @@
+import threading
 from types import SimpleNamespace
 
 import httpx
 import pytest
-import threading
 
 from worker.runner import WorkerRunner
 
@@ -145,6 +145,9 @@ def test_runner_retries_after_http_error():
         def wait(self, timeout):
             self.stopped = True
             return True
+
+        def set(self):
+            self.stopped = True
 
     client = FailingClient()
     executor = FakeExecutor()
