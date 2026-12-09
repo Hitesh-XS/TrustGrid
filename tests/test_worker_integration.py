@@ -131,3 +131,29 @@ def test_worker_handles_empty_coordinator_queue(integration_setup):
     assert not TaskInstance.objects.filter(
         worker=worker,
     ).exists()
+
+
+
+@pytest.mark.django_db
+def test_worker_heartbeat_updates_last_seen_at(integration_setup):
+    owner, worker, api_key, job = integration_setup
+
+    worker.last_seen_at = None
+    worker.save(update_fields=["last_seen_at"])
+
+    application = get_wsgi_application()
+    transport = httpx.WSGITransport(app=application)
+
+    config = WorkerConfig(
+        coordinator_url="http://testserver",
+        api_key=api_key,
+    )
+
+    with CoordinatorClient(config, transport=transport) as client:
+        result = client.heartbeat()
+
+    worker.refresh_from_db()
+
+    assert result["status"] == "ok"
+    assert result["last_seen_at"] is not None
+    assert worker.last_seen_at is not None
