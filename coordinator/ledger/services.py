@@ -1,4 +1,3 @@
-
 from django.conf import settings
 from django.db import transaction
 from django.db.models import Sum
@@ -23,10 +22,7 @@ def award_task_reward(*, task_instance, amount=None):
     if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
         raise ValueError("Reward amount must be a positive integer.")
 
-    instance = (
-        TaskInstance.objects.select_related("task", "worker")
-        .get(pk=task_instance.pk)
-    )
+    instance = TaskInstance.objects.select_related("task", "worker").get(pk=task_instance.pk)
 
     if instance.status != TaskInstance.Status.VALID:
         raise ValueError("Only valid task executions can earn credits.")
@@ -58,8 +54,6 @@ def award_task_reward(*, task_instance, amount=None):
 
 def get_worker_credit_balance(worker):
     """Return the worker's total earned credits."""
-    total = CreditTransaction.objects.filter(worker=worker).aggregate(
-        total=Sum("amount")
-    )["total"]
+    total = CreditTransaction.objects.filter(worker=worker).aggregate(total=Sum("amount"))["total"]
 
     return total or 0
