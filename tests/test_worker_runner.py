@@ -10,6 +10,7 @@ class FakeCoordinatorClient:
     def __init__(self, lease=None):
         self.lease = lease
         self.submitted = []
+        self.heartbeats = 0
 
     def lease_task(self):
         return self.lease
@@ -23,6 +24,10 @@ class FakeCoordinatorClient:
             }
         )
         return {"status": "submitted"}
+
+    def heartbeat(self):
+        self.heartbeats += 1
+        return {"status": "ok"}
 
 
 class FakeExecutor:
