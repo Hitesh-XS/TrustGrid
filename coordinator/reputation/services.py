@@ -1,4 +1,6 @@
 from django.db import transaction
+from scheduler.models import TaskInstance
+from validation.models import TaskValidation
 
 from .models import ReputationEvent, WorkerReputation
 
@@ -9,16 +11,20 @@ REJECTED_PENALTY = 5
 @transaction.atomic
 def record_task_outcome(*, worker, task_instance, accepted):
     """
-    Record one validated execution outcome and update worker reputation.
+    Record one coordinator-validated execution outcome.
 
     Returns:
         (reputation, created)
     """
-    if task_instance.worker_id != worker.pk:
-        raise ValueError("Task execution does not belong to this worker.")
-
     if not isinstance(accepted, bool):
         raise ValueError("Accepted must be a boolean.")
+
+    instance = TaskInstance.objects.select_related("task").get(
+        pk=task_instance.pk,
+    )
+
+    if instance.worker_id != worker.pk:
+        raise ValueError("Task execution does not belong to this worker.")
 
     reputation, _ = WorkerReputation.objects.get_or_create(
         worker=worker,
@@ -28,12 +34,39 @@ def record_task_outcome(*, worker, task_instance, accepted):
         pk=reputation.pk,
     )
 
-    # Recheck after acquiring the lock to prevent duplicate updates.
-    if ReputationEvent.objects.filter(task_instance=task_instance).exists():
+    # An existing event makes retries idempotent.
+    if ReputationEvent.objects.filter(task_instance=instance).exists():
         return reputation, False
 
-    score_delta = ACCEPTED_REWARD if accepted else -REJECTED_PENALTY
-    outcome = ReputationEvent.Outcome.ACCEPTED if accepted else ReputationEvent.Outcome.REJECTED
+    validation = TaskValidation.objects.filter(
+        task_id=instance.task_id,
+        status=TaskValidation.Status.ACCEPTED,
+    ).first()
+
+    if validation is None:
+        raise ValueError("Task does not have accepted validation.")
+
+    worker_id = str(worker.pk)
+
+    if accepted:
+        if instance.status != TaskInstance.Status.VALID:
+            raise ValueError("Accepted outcome requires a valid execution.")
+
+        if worker_id not in validation.agreeing_worker_ids:
+            raise ValueError("Worker is not in the agreeing validation group.")
+
+        score_delta = ACCEPTED_REWARD
+        outcome = ReputationEvent.Outcome.ACCEPTED
+
+    else:
+        if instance.status != TaskInstance.Status.INVALID:
+            raise ValueError("Rejected outcome requires an invalid execution.")
+
+        if worker_id not in validation.dissenting_worker_ids:
+            raise ValueError("Worker is not in the dissenting validation group.")
+
+        score_delta = -REJECTED_PENALTY
+        outcome = ReputationEvent.Outcome.REJECTED
 
     reputation.score = max(0, min(1000, reputation.score + score_delta))
 
@@ -42,10 +75,9 @@ def record_task_outcome(*, worker, task_instance, accepted):
     else:
         reputation.rejected_tasks += 1
 
-    # Event and score update commit or roll back together.
     ReputationEvent.objects.create(
         worker=worker,
-        task_instance=task_instance,
+        task_instance=instance,
         outcome=outcome,
         score_delta=score_delta,
     )

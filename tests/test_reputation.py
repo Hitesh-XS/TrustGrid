@@ -4,6 +4,7 @@ from jobs.models import Job, Task
 from reputation.models import ReputationEvent, WorkerReputation
 from reputation.services import record_task_outcome
 from scheduler.models import TaskInstance
+from validation.models import TaskValidation
 
 
 @pytest.fixture
@@ -31,6 +32,15 @@ def reputation_execution(tg_owner, tg_worker):
         lease_expires_at=timezone.now(),
         result_payload={"value": 5},
     )
+    TaskValidation.objects.create(
+        task=task,
+        status=TaskValidation.Status.ACCEPTED,
+        platform_class=worker.platform_class,
+        accepted_result={"value": 5},
+        agreeing_worker_ids=[str(worker.pk)],
+        dissenting_worker_ids=[],
+        evaluated_at=timezone.now(),
+    )
 
     return worker, task, instance
 
@@ -57,7 +67,15 @@ def test_accepted_execution_increases_reputation(reputation_execution):
 
 @pytest.mark.django_db
 def test_rejected_execution_decreases_reputation(reputation_execution):
-    worker, _, instance = reputation_execution
+    worker, task, instance = reputation_execution
+
+    instance.status = TaskInstance.Status.INVALID
+    instance.save(update_fields=["status"])
+
+    validation = TaskValidation.objects.get(task=task)
+    validation.agreeing_worker_ids = []
+    validation.dissenting_worker_ids = [str(worker.pk)]
+    validation.save(update_fields=["agreeing_worker_ids", "dissenting_worker_ids"])
 
     reputation, created = record_task_outcome(
         worker=worker,
@@ -122,20 +140,30 @@ def test_reputation_score_cannot_exceed_1000(reputation_execution):
 
 @pytest.mark.django_db
 def test_reputation_score_cannot_drop_below_zero(reputation_execution):
-    worker, _, instance = reputation_execution
+    worker, task, instance = reputation_execution
+
+    instance.status = TaskInstance.Status.INVALID
+    instance.save(update_fields=["status"])
+
+    validation = TaskValidation.objects.get(task=task)
+    validation.agreeing_worker_ids = []
+    validation.dissenting_worker_ids = [str(worker.pk)]
+    validation.save(update_fields=["agreeing_worker_ids", "dissenting_worker_ids"])
 
     WorkerReputation.objects.create(
         worker=worker,
         score=0,
     )
 
-    reputation, _ = record_task_outcome(
+    reputation, created = record_task_outcome(
         worker=worker,
         task_instance=instance,
         accepted=False,
     )
 
+    assert created is True
     assert reputation.score == 0
+    assert reputation.rejected_tasks == 1
 
 
 @pytest.mark.django_db

@@ -7,6 +7,7 @@ from django.db import transaction
 from django.utils import timezone
 from jobs.models import Job, Task
 from ledger.services import award_task_reward
+from reputation.services import record_task_outcome
 from validation.engine import ResultSubmission, ValidationPolicy, ValidationStatus, validate_results
 from validation.models import TaskValidation
 
@@ -236,6 +237,11 @@ def submit_task_result(*, worker, instance_id, nonce, result):
         )
 
         award_task_reward(task_instance=instance)
+        record_task_outcome(
+            worker=instance.worker,
+            task_instance=instance,
+            accepted=True,
+        )
         task.status = Task.Status.COMPLETE
         task.save(update_fields=["status", "updated_at"])
 
@@ -302,9 +308,28 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                 },
             )
             # Reward only workers whose results reached the accepted quorum.
+            # Reward and increase reputation for agreeing workers.
+            # Penalize only workers explicitly identified as dissenting.
+            dissenting_ids = set(decision.dissenting_worker_ids)
+
             for submitted_instance in submitted_instances:
+                worker_id = str(submitted_instance.worker_id)
+
                 if submitted_instance.status == TaskInstance.Status.VALID:
                     award_task_reward(task_instance=submitted_instance)
+
+                    record_task_outcome(
+                        worker=submitted_instance.worker,
+                        task_instance=submitted_instance,
+                        accepted=True,
+                    )
+
+                elif worker_id in dissenting_ids:
+                    record_task_outcome(
+                        worker=submitted_instance.worker,
+                        task_instance=submitted_instance,
+                        accepted=False,
+                    )
 
             task.status = Task.Status.COMPLETE
             task.save(update_fields=["status", "updated_at"])
