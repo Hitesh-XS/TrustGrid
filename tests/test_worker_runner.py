@@ -121,12 +121,16 @@ def test_runner_rejects_non_positive_poll_interval():
 
 
 def test_runner_retries_after_http_error():
+    stop_event = threading.Event()
+
     class FailingClient:
         def __init__(self):
             self.calls = 0
 
         def lease_task(self):
             self.calls += 1
+            stop_event.set()
+
             raise httpx.ConnectError(
                 "Coordinator unavailable",
                 request=httpx.Request(
@@ -135,24 +139,9 @@ def test_runner_retries_after_http_error():
                 ),
             )
 
-    class StopAfterOneWait:
-        def __init__(self):
-            self.stopped = False
-
-        def is_set(self):
-            return self.stopped
-
-        def wait(self, timeout):
-            self.stopped = True
-            return True
-
-        def set(self):
-            self.stopped = True
-
     client = FailingClient()
     executor = FakeExecutor()
     runner = WorkerRunner(client, executor, 0.01)
-    stop_event = StopAfterOneWait()
 
     runner.run_forever(stop_event=stop_event)
 
