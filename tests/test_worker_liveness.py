@@ -94,7 +94,7 @@ def test_service_returns_number_of_workers_marked_offline(
     now = timezone.now()
 
     for index in range(3):
-        worker = Worker.objects.create(
+        Worker.objects.create(
             owner=tg_owner,
             name=f"Stale Worker {index}",
             api_key_prefix=f"stale{index:03d}",
