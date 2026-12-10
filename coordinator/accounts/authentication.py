@@ -1,3 +1,4 @@
+
 import hmac
 
 from rest_framework.authentication import BaseAuthentication
@@ -9,10 +10,12 @@ from .security import extract_key_prefix, hash_api_key
 
 class WorkerAuthentication(BaseAuthentication):
     """
-    Authenticate workers using:
+    Authenticate active workers using:
 
         Authorization: Bearer <worker-api-key>
     """
+
+    allowed_statuses = (Worker.Status.ACTIVE,)
 
     def authenticate(self, request):
         authorization = request.META.get("HTTP_AUTHORIZATION", "")
@@ -35,7 +38,7 @@ class WorkerAuthentication(BaseAuthentication):
             Worker.objects.select_related("owner")
             .filter(
                 api_key_prefix=key_prefix,
-                status=Worker.Status.ACTIVE,
+                status__in=self.allowed_statuses,
                 owner__is_active=True,
             )
             .first()
@@ -53,3 +56,14 @@ class WorkerAuthentication(BaseAuthentication):
 
     def authenticate_header(self, request):
         return "Bearer"
+
+
+class WorkerHeartbeatAuthentication(WorkerAuthentication):
+    """
+    Allow active and offline workers to authenticate for heartbeats only.
+    """
+
+    allowed_statuses = (
+        Worker.Status.ACTIVE,
+        Worker.Status.OFFLINE,
+    )
