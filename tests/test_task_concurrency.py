@@ -1,10 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 
 import pytest
 from accounts.services import create_worker
 from django.db import close_old_connections
 from jobs.models import Job, Task
-from scheduler.services import lease_next_task
+from scheduler.services import lease_next_task, recover_offline_worker_tasks
 
 
 @pytest.mark.django_db(transaction=True)
@@ -49,3 +50,193 @@ def test_two_workers_claim_different_tasks(tg_owner):
 
     assert None not in claimed_task_ids
     assert len(set(claimed_task_ids)) == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_multiple_workers_cannot_claim_same_single_replica_task(tg_owner):
+    worker_count = 5
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Single Task Competition Job",
+        task_count=1,
+        replication_factor=1,
+    )
+
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"value": 100},
+    )
+
+    workers = [
+        create_worker(tg_owner, f"Competition Worker {index}")[0] for index in range(worker_count)
+    ]
+
+    barrier = Barrier(worker_count)
+
+    def claim(worker_id):
+        close_old_connections()
+
+        try:
+            from accounts.models import Worker
+
+            worker = Worker.objects.get(pk=worker_id)
+
+            barrier.wait(timeout=10)
+
+            leased = lease_next_task(worker)
+
+            return leased[0].task_id if leased else None
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = [executor.submit(claim, worker.id) for worker in workers]
+        claimed_task_ids = [future.result() for future in futures]
+
+    successful_claims = [task_id for task_id in claimed_task_ids if task_id is not None]
+
+    assert successful_claims == [task.id]
+
+    task.refresh_from_db()
+
+    assert task.attempt_count == 1
+    assert task.instances.count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_recovery_expires_lease_only_once(tg_owner):
+    from threading import Barrier
+
+    from accounts.models import Worker
+    from scheduler.models import TaskInstance
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Concurrent Recovery Job",
+        task_count=1,
+    )
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"value": 42},
+    )
+
+    worker, _ = create_worker(tg_owner, "Concurrent Recovery Worker")
+
+    instance = lease_next_task(worker)[0]
+
+    Worker.objects.filter(pk=worker.pk).update(
+        status=Worker.Status.OFFLINE,
+    )
+
+    barrier = Barrier(2)
+
+    def recover():
+        close_old_connections()
+        try:
+            barrier.wait(timeout=10)
+            return recover_offline_worker_tasks()
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(recover),
+            executor.submit(recover),
+        ]
+        recovery_counts = [future.result() for future in futures]
+
+    assert sorted(recovery_counts) == [0, 1]
+
+    instance.refresh_from_db()
+    task.refresh_from_db()
+
+    assert instance.status == TaskInstance.Status.EXPIRED
+    assert task.status == Task.Status.PENDING
+    assert task.attempt_count == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_worker_cannot_lease_task_while_recovery_is_settling(tg_owner, monkeypatch):
+    import scheduler.services as scheduler_services
+    from accounts.models import Worker
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Recovery And Leasing Race Job",
+        task_count=1,
+    )
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"value": 42},
+    )
+
+    offline_worker, _ = create_worker(tg_owner, "Offline Recovery Worker")
+    replacement_worker, _ = create_worker(tg_owner, "Replacement Worker")
+
+    instance = lease_next_task(offline_worker)[0]
+
+    Worker.objects.filter(pk=offline_worker.pk).update(
+        status=Worker.Status.OFFLINE,
+    )
+
+    recovery_has_task_lock = Event()
+    allow_recovery_to_finish = Event()
+
+    original_settle = scheduler_services.settle_task_after_attempt_loss
+
+    def paused_settle(task_to_settle, now):
+        recovery_has_task_lock.set()
+
+        if not allow_recovery_to_finish.wait(timeout=10):
+            raise TimeoutError("Recovery was not released by the test.")
+
+        return original_settle(task_to_settle, now)
+
+    monkeypatch.setattr(
+        scheduler_services,
+        "settle_task_after_attempt_loss",
+        paused_settle,
+    )
+
+    def recover():
+        close_old_connections()
+        try:
+            return recover_offline_worker_tasks()
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        recovery_future = executor.submit(recover)
+
+        try:
+            assert recovery_has_task_lock.wait(timeout=10), (
+                "Recovery did not acquire the task lock."
+            )
+
+            # Recovery is holding the task lock at this point.
+            leased = lease_next_task(replacement_worker)
+
+            assert leased is None
+        finally:
+            allow_recovery_to_finish.set()
+
+        assert recovery_future.result() == 1
+
+    instance.refresh_from_db()
+    task.refresh_from_db()
+
+    assert instance.status == "expired"
+    assert task.status == Task.Status.PENDING
+
+    # Once recovery commits, the replacement worker can claim the task.
+    replacement_lease = lease_next_task(replacement_worker)
+
+    assert replacement_lease is not None
+    assert replacement_lease[0].task_id == task.id
+
+    task.refresh_from_db()
+    assert task.attempt_count == 2
