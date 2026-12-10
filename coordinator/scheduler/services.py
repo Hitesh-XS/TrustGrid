@@ -18,22 +18,19 @@ from .models import TaskInstance
 def hash_nonce(nonce):
     return hashlib.sha256(nonce.encode("utf-8")).hexdigest()
 
-ACTIVE_ATTEMPT_STATUSES = [
-    TaskInstance.Status.LEASED,
-    TaskInstance.Status.RUNNING,
-    TaskInstance.Status.SUBMITTED,
-    TaskInstance.Status.VALID,
-]
-
 
 def update_job_status_if_terminal(job_id, now):
     """Complete or fail a job when all of its tasks are terminal."""
-    remaining = Task.objects.filter(job_id=job_id).exclude(
-        status__in=[
-            Task.Status.COMPLETE,
-            Task.Status.FAILED,
-        ]
-    ).exists()
+    remaining = (
+        Task.objects.filter(job_id=job_id)
+        .exclude(
+            status__in=[
+                Task.Status.COMPLETE,
+                Task.Status.FAILED,
+            ]
+        )
+        .exists()
+    )
 
     if remaining:
         return
@@ -51,29 +48,53 @@ def update_job_status_if_terminal(job_id, now):
 
 def settle_task_after_attempt_loss(task, now):
     """
-    Requeue a task after a lease is lost, or fail it when its
-    maximum number of issued attempts has been reached.
+    Requeue a task after a lease is lost, or fail it when no
+    further useful attempts can be issued.
     """
     if task.status in (Task.Status.COMPLETE, Task.Status.FAILED):
         return
 
-    has_remaining_attempt = TaskInstance.objects.filter(
+    has_active_lease = TaskInstance.objects.filter(
         task_id=task.pk,
-        status__in=ACTIVE_ATTEMPT_STATUSES,
+        status__in=[
+            TaskInstance.Status.LEASED,
+            TaskInstance.Status.RUNNING,
+        ],
     ).exists()
 
-    if has_remaining_attempt:
+    if has_active_lease:
         return
 
+    submitted_instances = TaskInstance.objects.filter(
+        task_id=task.pk,
+        status=TaskInstance.Status.SUBMITTED,
+    )
+
+    has_submitted_results = submitted_instances.exists()
     max_attempts = settings.TRUSTGRID_MAX_TASK_ATTEMPTS
 
     if task.attempt_count >= max_attempts:
+        if has_submitted_results:
+            submitted_instances.update(
+                status=TaskInstance.Status.INVALID,
+                updated_at=now,
+            )
+
+            TaskValidation.objects.filter(task=task).update(
+                status=TaskValidation.Status.DISPUTED,
+                evaluated_at=now,
+            )
+
         task.status = Task.Status.FAILED
         task.save(update_fields=["status", "updated_at"])
         update_job_status_if_terminal(task.job_id, now)
-    else:
-        task.status = Task.Status.PENDING
-        task.save(update_fields=["status", "updated_at"])
+        return
+
+    if has_submitted_results:
+        return
+
+    task.status = Task.Status.PENDING
+    task.save(update_fields=["status", "updated_at"])
 
 
 @transaction.atomic
@@ -187,9 +208,7 @@ def lease_next_task(worker):
 
     selected_task.attempt_count += 1
     selected_task.status = Task.Status.ACTIVE
-    selected_task.save(
-        update_fields=["attempt_count", "status", "updated_at"]
-    )
+    selected_task.save(update_fields=["attempt_count", "status", "updated_at"])
 
     Job.objects.filter(pk=selected_task.job_id).update(
         status=Job.Status.ACTIVE,
@@ -401,6 +420,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
 
             task.status = Task.Status.FAILED
             task.save(update_fields=["status", "updated_at"])
+            update_job_status_if_terminal(task.job_id, now)
 
         else:
             # More replicas are needed before making a final decision.

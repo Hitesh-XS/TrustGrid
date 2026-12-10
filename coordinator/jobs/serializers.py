@@ -1,7 +1,6 @@
+from accounts.models import Owner
 from django.conf import settings
 from rest_framework import serializers
-
-from accounts.models import Owner
 
 from .models import Job
 
@@ -37,9 +36,7 @@ class JobCreateSerializer(serializers.Serializer):
     def validate_tasks(self, value):
         for index, payload in enumerate(value):
             if not isinstance(payload, dict):
-                raise serializers.ValidationError(
-                    f"Task {index} input must be a JSON object."
-                )
+                raise serializers.ValidationError(f"Task {index} input must be a JSON object.")
         return value
 
     def validate_replication_factor(self, value):
@@ -47,17 +44,14 @@ class JobCreateSerializer(serializers.Serializer):
 
         if value > max_attempts:
             raise serializers.ValidationError(
-                "Replication factor cannot exceed the maximum task attempts "
-                f"({max_attempts})."
+                f"Replication factor cannot exceed the maximum task attempts ({max_attempts})."
             )
 
         return value
 
     def validate(self, attrs):
         if not isinstance(attrs.get("metadata", {}), dict):
-            raise serializers.ValidationError(
-                {"metadata": "Metadata must be a JSON object."}
-            )
+            raise serializers.ValidationError({"metadata": "Metadata must be a JSON object."})
         return attrs
 
 
