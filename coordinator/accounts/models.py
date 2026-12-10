@@ -21,6 +21,7 @@ class Worker(models.Model):
 
     class Status(models.TextChoices):
         ACTIVE = "active", "Active"
+        OFFLINE = "offline", "Offline"
         SUSPENDED = "suspended", "Suspended"
         REVOKED = "revoked", "Revoked"
 
