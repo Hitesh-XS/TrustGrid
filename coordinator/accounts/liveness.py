@@ -1,4 +1,3 @@
-
 from datetime import timedelta
 
 from django.conf import settings
@@ -20,10 +19,7 @@ def mark_stale_workers(now=None):
 
     stale_workers = Worker.objects.filter(
         status=Worker.Status.ACTIVE,
-    ).filter(
-        Q(last_seen_at__lt=cutoff)
-        | Q(last_seen_at__isnull=True, created_at__lt=cutoff)
-    )
+    ).filter(Q(last_seen_at__lt=cutoff) | Q(last_seen_at__isnull=True, created_at__lt=cutoff))
 
     return stale_workers.update(
         status=Worker.Status.OFFLINE,
