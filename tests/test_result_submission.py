@@ -269,3 +269,158 @@ def test_replicated_task_rewards_only_workers_in_accepted_quorum(
     assert reputation2.score == 95
     assert reputation2.accepted_tasks == 0
     assert reputation2.rejected_tasks == 1
+
+
+@pytest.mark.django_db
+def test_disputed_replicas_can_be_retried_with_new_workers(
+    tg_owner,
+    tg_worker,
+    tg_worker_client,
+):
+    from accounts.services import create_worker
+    from rest_framework.test import APIClient
+
+    worker1, _ = tg_worker
+    worker2, key2 = create_worker(tg_owner, "Disagreement Worker 2")
+    worker3, key3 = create_worker(tg_owner, "Retry Worker 1")
+    worker4, key4 = create_worker(tg_owner, "Retry Worker 2")
+
+    def make_client(key):
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {key}")
+        return client
+
+    client2 = make_client(key2)
+    client3 = make_client(key3)
+    client4 = make_client(key4)
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Disagreement Retry Job",
+        task_count=1,
+        replication_factor=2,
+    )
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"operation": "add", "values": [10, 20]},
+    )
+
+    # First two workers submit disagreeing results.
+    first_lease = tg_worker_client.post("/api/worker/tasks/lease/")
+    second_lease = client2.post("/api/worker/tasks/lease/")
+
+    assert first_lease.status_code == 200
+    assert second_lease.status_code == 200
+    assert first_lease.data["task_id"] == task.id
+    assert second_lease.data["task_id"] == task.id
+
+    first_result = tg_worker_client.post(
+        f"/api/worker/tasks/{first_lease.data['instance_id']}/submit/",
+        {"nonce": first_lease.data["nonce"], "result": {"value": 30}},
+        format="json",
+    )
+    second_result = client2.post(
+        f"/api/worker/tasks/{second_lease.data['instance_id']}/submit/",
+        {"nonce": second_lease.data["nonce"], "result": {"value": 50}},
+        format="json",
+    )
+
+    assert first_result.status_code == 200
+    assert second_result.status_code == 200
+
+    task.refresh_from_db()
+    assert task.status == Task.Status.ACTIVE
+    assert task.attempt_count == 2
+
+    # Fresh workers receive the retry leases.
+    third_lease = client3.post("/api/worker/tasks/lease/")
+    fourth_lease = client4.post("/api/worker/tasks/lease/")
+
+    assert third_lease.status_code == 200
+    assert fourth_lease.status_code == 200
+    assert third_lease.data["task_id"] == task.id
+    assert fourth_lease.data["task_id"] == task.id
+
+    # The retry workers agree, so the task should complete.
+    third_result = client3.post(
+        f"/api/worker/tasks/{third_lease.data['instance_id']}/submit/",
+        {"nonce": third_lease.data["nonce"], "result": {"value": 30}},
+        format="json",
+    )
+    fourth_result = client4.post(
+        f"/api/worker/tasks/{fourth_lease.data['instance_id']}/submit/",
+        {"nonce": fourth_lease.data["nonce"], "result": {"value": 30}},
+        format="json",
+    )
+
+    assert third_result.status_code == 200
+    assert fourth_result.status_code == 200
+
+    task.refresh_from_db()
+    job.refresh_from_db()
+
+    assert task.status == Task.Status.COMPLETE
+    assert job.status == Job.Status.COMPLETE
+    assert task.attempt_count == 4
+
+
+@pytest.mark.django_db
+def test_disputed_task_fails_when_max_attempts_are_exhausted(
+    tg_owner,
+    tg_worker,
+    tg_worker_client,
+):
+    from accounts.services import create_worker
+    from django.conf import settings
+    from rest_framework.test import APIClient
+
+    worker1, _ = tg_worker
+    worker2, key2 = create_worker(tg_owner, "Final Attempt Worker")
+
+    client2 = APIClient()
+    client2.credentials(HTTP_AUTHORIZATION=f"Bearer {key2}")
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Exhausted Attempts Job",
+        task_count=1,
+        replication_factor=2,
+    )
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"operation": "add", "values": [10, 20]},
+    )
+
+    # Simulate earlier failed attempts while preserving two available
+    # final leases.
+    task.attempt_count = settings.TRUSTGRID_MAX_TASK_ATTEMPTS - 2
+    task.save(update_fields=["attempt_count"])
+
+    first = tg_worker_client.post("/api/worker/tasks/lease/")
+    second = client2.post("/api/worker/tasks/lease/")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+    first_result = tg_worker_client.post(
+        f"/api/worker/tasks/{first.data['instance_id']}/submit/",
+        {"nonce": first.data["nonce"], "result": {"value": 30}},
+        format="json",
+    )
+    second_result = client2.post(
+        f"/api/worker/tasks/{second.data['instance_id']}/submit/",
+        {"nonce": second.data["nonce"], "result": {"value": 50}},
+        format="json",
+    )
+
+    assert first_result.status_code == 200
+    assert second_result.status_code == 200
+
+    task.refresh_from_db()
+    job.refresh_from_db()
+
+    assert task.attempt_count == settings.TRUSTGRID_MAX_TASK_ATTEMPTS
+    assert task.status == Task.Status.FAILED
+    assert job.status == Job.Status.FAILED

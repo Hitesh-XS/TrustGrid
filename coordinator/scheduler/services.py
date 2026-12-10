@@ -398,18 +398,24 @@ def submit_task_result(*, worker, instance_id, nonce, result):
             task.save(update_fields=["status", "updated_at"])
 
         elif len(submitted_instances) >= replication_factor:
-            # All requested replicas have submitted, but no quorum
-            # was reached. This task requires manual investigation.
+            # The requested replicas disagree. Invalidate these results
+            # and allow fresh workers to retry while attempts remain.
             all_worker_ids = sorted(str(item.worker_id) for item in submitted_instances)
 
             for submitted_instance in submitted_instances:
                 submitted_instance.status = TaskInstance.Status.INVALID
                 submitted_instance.save(update_fields=["status", "updated_at"])
 
+            attempts_exhausted = task.attempt_count >= settings.TRUSTGRID_MAX_TASK_ATTEMPTS
+
             TaskValidation.objects.update_or_create(
                 task=task,
                 defaults={
-                    "status": TaskValidation.Status.DISPUTED,
+                    "status": (
+                        TaskValidation.Status.DISPUTED
+                        if attempts_exhausted
+                        else TaskValidation.Status.PENDING
+                    ),
                     "platform_class": None,
                     "accepted_result": None,
                     "agreeing_worker_ids": [],
@@ -418,9 +424,10 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                 },
             )
 
-            task.status = Task.Status.FAILED
-            task.save(update_fields=["status", "updated_at"])
-            update_job_status_if_terminal(task.job_id, now)
+            if attempts_exhausted:
+                task.status = Task.Status.FAILED
+                task.save(update_fields=["status", "updated_at"])
+                update_job_status_if_terminal(task.job_id, now)
 
         else:
             # More replicas are needed before making a final decision.

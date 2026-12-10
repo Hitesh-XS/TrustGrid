@@ -221,3 +221,82 @@ def test_recovered_lease_returns_gone_for_old_result(
 
     instance.refresh_from_db()
     assert instance.status == TaskInstance.Status.EXPIRED
+
+
+@pytest.mark.django_db
+def test_offline_recovery_fails_task_after_max_attempts(
+    leased_task,
+):
+    from django.conf import settings
+
+    worker = leased_task["worker"]
+    task = leased_task["task"]
+    instance = leased_task["instance"]
+    job = leased_task["job"]
+
+    task.attempt_count = settings.TRUSTGRID_MAX_TASK_ATTEMPTS
+    task.save(update_fields=["attempt_count"])
+
+    worker.status = Worker.Status.OFFLINE
+    worker.save(update_fields=["status"])
+
+    recovered = recover_offline_worker_tasks()
+
+    task.refresh_from_db()
+    instance.refresh_from_db()
+    job.refresh_from_db()
+
+    assert recovered == 1
+    assert instance.status == TaskInstance.Status.EXPIRED
+    assert task.status == Task.Status.FAILED
+    assert job.status == "failed"
+
+
+@pytest.mark.django_db
+def test_recovery_does_not_fail_task_while_another_replica_is_active(  # noqa: F811
+    tg_owner,
+    tg_worker,
+    tg_worker_client,
+):
+    from django.conf import settings
+
+    first_worker, _ = tg_worker
+    second_worker, second_key = create_worker(tg_owner, "Second Replica")
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Retry Limit Replica Job",
+        task_count=1,
+        replication_factor=2,
+    )
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"operation": "add", "values": [2, 3]},
+    )
+
+    first = tg_worker_client.post("/api/worker/tasks/lease/")
+
+    second_client = APIClient()
+    second_client.credentials(HTTP_AUTHORIZATION=f"Bearer {second_key}")
+    second = second_client.post("/api/worker/tasks/lease/")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.data["task_id"] == task.id
+    assert second.data["task_id"] == task.id
+
+    task.attempt_count = settings.TRUSTGRID_MAX_TASK_ATTEMPTS
+    task.save(update_fields=["attempt_count"])
+
+    first_worker.status = Worker.Status.OFFLINE
+    first_worker.save(update_fields=["status"])
+
+    recovered = recover_offline_worker_tasks()
+
+    task.refresh_from_db()
+    job.refresh_from_db()
+
+    assert recovered == 1
+    assert task.status == Task.Status.ACTIVE
+    assert job.status == Job.Status.ACTIVE

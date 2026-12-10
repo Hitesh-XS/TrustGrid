@@ -72,7 +72,6 @@ def test_expired_lease_can_be_reassigned(
 ):
     from datetime import timedelta
 
-    from django.conf import settings
     from django.utils import timezone
     from rest_framework.test import APIClient
 
@@ -150,29 +149,3 @@ def test_task_can_be_leased_by_multiple_distinct_workers(
 
     assert instances.count() == 2
     assert instances.values("worker_id").distinct().count() == 2
-
-
-@pytest.mark.django_db
-def test_offline_recovery_fails_task_after_max_attempts(
-    leased_task,
-):
-    worker = leased_task["worker"]
-    task = leased_task["task"]
-    instance = leased_task["instance"]
-
-    task.attempt_count = settings.TRUSTGRID_MAX_TASK_ATTEMPTS
-    task.save(update_fields=["attempt_count"])
-
-    worker.status = Worker.Status.OFFLINE
-    worker.save(update_fields=["status"])
-
-    recovered = recover_offline_worker_tasks()
-
-    task.refresh_from_db()
-    instance.refresh_from_db()
-    leased_task["job"].refresh_from_db()
-
-    assert recovered == 1
-    assert instance.status == TaskInstance.Status.EXPIRED
-    assert task.status == Task.Status.FAILED
-    assert leased_task["job"].status == "failed"

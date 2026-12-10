@@ -26,6 +26,7 @@ def test_admin_creates_job_and_shards_tasks(tg_admin_client, tg_owner):
 
     assert job.owner == tg_owner
     assert job.task_count == 3
+    assert job.replication_factor == 1
     assert job.status == Job.Status.PENDING
 
     assert [task.sequence for task in tasks] == [0, 1, 2]
@@ -104,3 +105,48 @@ def test_job_rejects_inactive_owner(tg_admin_client, tg_owner):
 
     assert response.status_code == 400
     assert Job.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_job_rejects_replication_factor_above_max_attempts(
+    tg_admin_client,
+    tg_owner,
+):
+    from django.conf import settings
+
+    response = tg_admin_client.post(
+        "/api/jobs/",
+        {
+            "owner_id": tg_owner.id,
+            "name": "Excessive Replication Job",
+            "replication_factor": settings.TRUSTGRID_MAX_TASK_ATTEMPTS + 1,
+            "tasks": [{"number": 1}],
+        },
+        format="json",
+    )
+
+    assert response.status_code == 400
+    assert Job.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_job_creation_saves_custom_replication_factor(
+    tg_admin_client,
+    tg_owner,
+):
+    response = tg_admin_client.post(
+        "/api/jobs/",
+        {
+            "owner_id": tg_owner.id,
+            "name": "Replicated Job",
+            "replication_factor": 3,
+            "tasks": [{"number": 1}],
+        },
+        format="json",
+    )
+
+    assert response.status_code == 201
+
+    job = Job.objects.get(pk=response.data["id"])
+
+    assert job.replication_factor == 3
