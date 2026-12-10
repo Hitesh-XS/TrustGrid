@@ -211,7 +211,6 @@ def test_offline_worker_cannot_lease_tasks(integration_setup):
     assert not TaskInstance.objects.filter(task=task).exists()
 
 
-
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize(
     "worker_status",
