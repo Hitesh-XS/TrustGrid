@@ -156,3 +156,56 @@ def test_worker_heartbeat_updates_last_seen_at(integration_setup):
     assert result["status"] == "ok"
     assert result["last_seen_at"] is not None
     assert worker.last_seen_at is not None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_offline_worker_reactivates_through_heartbeat(integration_setup):
+    owner, worker, api_key, job = integration_setup
+
+    worker.status = worker.Status.OFFLINE
+    worker.save(update_fields=["status"])
+
+    application = get_wsgi_application()
+    transport = httpx.WSGITransport(app=application)
+
+    config = WorkerConfig(
+        coordinator_url="http://testserver",
+        api_key=api_key,
+    )
+
+    with CoordinatorClient(config, transport=transport) as client:
+        result = client.heartbeat()
+
+    worker.refresh_from_db()
+
+    assert result["status"] == "ok"
+    assert worker.status == worker.Status.ACTIVE
+    assert worker.last_seen_at is not None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_offline_worker_cannot_lease_tasks(integration_setup):
+    owner, worker, api_key, job = integration_setup
+
+    worker.status = worker.Status.OFFLINE
+    worker.save(update_fields=["status"])
+
+    application = get_wsgi_application()
+    transport = httpx.WSGITransport(app=application)
+
+    config = WorkerConfig(
+        coordinator_url="http://testserver",
+        api_key=api_key,
+    )
+
+    with CoordinatorClient(config, transport=transport) as client:
+        with pytest.raises(httpx.HTTPStatusError) as exc_info:
+            client.lease_task()
+
+    assert exc_info.value.response.status_code == 403
+
+    worker.refresh_from_db()
+    assert worker.status == worker.Status.OFFLINE
+
+    task = Task.objects.get(job=job, sequence=0)
+    assert not TaskInstance.objects.filter(task=task).exists()
