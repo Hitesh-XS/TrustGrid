@@ -18,6 +18,63 @@ from .models import TaskInstance
 def hash_nonce(nonce):
     return hashlib.sha256(nonce.encode("utf-8")).hexdigest()
 
+ACTIVE_ATTEMPT_STATUSES = [
+    TaskInstance.Status.LEASED,
+    TaskInstance.Status.RUNNING,
+    TaskInstance.Status.SUBMITTED,
+    TaskInstance.Status.VALID,
+]
+
+
+def update_job_status_if_terminal(job_id, now):
+    """Complete or fail a job when all of its tasks are terminal."""
+    remaining = Task.objects.filter(job_id=job_id).exclude(
+        status__in=[
+            Task.Status.COMPLETE,
+            Task.Status.FAILED,
+        ]
+    ).exists()
+
+    if remaining:
+        return
+
+    has_failed_tasks = Task.objects.filter(
+        job_id=job_id,
+        status=Task.Status.FAILED,
+    ).exists()
+
+    Job.objects.filter(pk=job_id).update(
+        status=Job.Status.FAILED if has_failed_tasks else Job.Status.COMPLETE,
+        updated_at=now,
+    )
+
+
+def settle_task_after_attempt_loss(task, now):
+    """
+    Requeue a task after a lease is lost, or fail it when its
+    maximum number of issued attempts has been reached.
+    """
+    if task.status in (Task.Status.COMPLETE, Task.Status.FAILED):
+        return
+
+    has_remaining_attempt = TaskInstance.objects.filter(
+        task_id=task.pk,
+        status__in=ACTIVE_ATTEMPT_STATUSES,
+    ).exists()
+
+    if has_remaining_attempt:
+        return
+
+    max_attempts = settings.TRUSTGRID_MAX_TASK_ATTEMPTS
+
+    if task.attempt_count >= max_attempts:
+        task.status = Task.Status.FAILED
+        task.save(update_fields=["status", "updated_at"])
+        update_job_status_if_terminal(task.job_id, now)
+    else:
+        task.status = Task.Status.PENDING
+        task.save(update_fields=["status", "updated_at"])
+
 
 @transaction.atomic
 def lease_next_task(worker):
