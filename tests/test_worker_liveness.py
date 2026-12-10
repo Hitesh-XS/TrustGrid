@@ -1,12 +1,10 @@
-
 from datetime import timedelta
 
 import pytest
-from django.test import override_settings
-from django.utils import timezone
-
 from accounts.liveness import mark_stale_workers
 from accounts.models import Worker
+from django.test import override_settings
+from django.utils import timezone
 
 
 @pytest.mark.django_db
@@ -99,7 +97,7 @@ def test_service_returns_number_of_workers_marked_offline(
         worker = Worker.objects.create(
             owner=tg_owner,
             name=f"Stale Worker {index}",
-            api_key_prefix=f"testprefix{index:03d}",
+            api_key_prefix=f"stale{index:03d}",
             api_key_hash="a" * 64,
             last_seen_at=now - timedelta(seconds=120),
         )
@@ -107,7 +105,10 @@ def test_service_returns_number_of_workers_marked_offline(
     count = mark_stale_workers(now=now)
 
     assert count == 3
-    assert Worker.objects.filter(
-        status=Worker.Status.OFFLINE,
-        name__startswith="Stale Worker",
-    ).count() == 3
+    assert (
+        Worker.objects.filter(
+            status=Worker.Status.OFFLINE,
+            name__startswith="Stale Worker",
+        ).count()
+        == 3
+    )
