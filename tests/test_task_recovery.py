@@ -300,3 +300,147 @@ def test_recovery_does_not_fail_task_while_another_replica_is_active(  # noqa: F
     assert recovered == 1
     assert task.status == Task.Status.ACTIVE
     assert job.status == Job.Status.ACTIVE
+
+
+@pytest.mark.django_db
+def test_repeated_recovery_is_idempotent(leased_task):
+    worker = leased_task["worker"]
+    task = leased_task["task"]
+    instance = leased_task["instance"]
+
+    worker.status = Worker.Status.OFFLINE
+    worker.save(update_fields=["status"])
+
+    # First recovery expires the lease.
+    first_recovery = recover_offline_worker_tasks()
+
+    instance.refresh_from_db()
+    task.refresh_from_db()
+
+    assert first_recovery == 1
+    assert instance.status == TaskInstance.Status.EXPIRED
+    assert task.status == Task.Status.PENDING
+
+    # Repeating recovery must not process the same lease again.
+    second_recovery = recover_offline_worker_tasks()
+
+    instance.refresh_from_db()
+    task.refresh_from_db()
+
+    assert second_recovery == 0
+    assert instance.status == TaskInstance.Status.EXPIRED
+    assert task.status == Task.Status.PENDING
+    assert task.attempt_count == 1
+
+
+@pytest.mark.django_db
+def test_reconnected_worker_cannot_interfere_with_replacement_lease(
+    leased_task,
+    tg_worker_client,
+):
+    worker = leased_task["worker"]
+    task = leased_task["task"]
+    old_instance = leased_task["instance"]
+
+    # Worker A goes offline and loses its lease.
+    worker.status = Worker.Status.OFFLINE
+    worker.save(update_fields=["status"])
+
+    recovered = recover_offline_worker_tasks()
+
+    assert recovered == 1
+
+    # Worker B claims the recovered task.
+    _, replacement_key = create_worker(worker.owner, "Replacement Worker")
+
+    replacement_client = APIClient()
+    replacement_client.credentials(HTTP_AUTHORIZATION=f"Bearer {replacement_key}")
+
+    replacement = replacement_client.post("/api/worker/tasks/lease/")
+
+    assert replacement.status_code == 200
+    assert replacement.data["task_id"] == task.id
+
+    replacement_instance = TaskInstance.objects.get(pk=replacement.data["instance_id"])
+
+    # Worker A reconnects using its original credentials.
+    heartbeat = tg_worker_client.post("/api/worker/heartbeat/")
+
+    assert heartbeat.status_code == 200
+
+    # Worker A attempts to submit its old result.
+    old_result = tg_worker_client.post(
+        f"/api/worker/tasks/{old_instance.id}/submit/",
+        {
+            "nonce": leased_task["nonce"],
+            "result": {"value": 5},
+        },
+        format="json",
+    )
+
+    assert old_result.status_code == 410
+
+    old_instance.refresh_from_db()
+    replacement_instance.refresh_from_db()
+    task.refresh_from_db()
+
+    assert old_instance.status == TaskInstance.Status.EXPIRED
+    assert replacement_instance.status == TaskInstance.Status.LEASED
+    assert task.status == Task.Status.ACTIVE
+
+
+@pytest.mark.django_db
+def test_recovery_preserves_task_when_another_replica_submitted(
+    tg_owner,
+    tg_worker,
+    tg_worker_client,
+):
+    first_worker, _ = tg_worker
+    second_worker, second_key = create_worker(tg_owner, "Submitted Replica")
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Submitted Replica Recovery Job",
+        task_count=1,
+        replication_factor=2,
+    )
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"operation": "add", "values": [2, 3]},
+    )
+
+    first = tg_worker_client.post("/api/worker/tasks/lease/")
+
+    second_client = APIClient()
+    second_client.credentials(HTTP_AUTHORIZATION=f"Bearer {second_key}")
+    second = second_client.post("/api/worker/tasks/lease/")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+    second_result = second_client.post(
+        f"/api/worker/tasks/{second.data['instance_id']}/submit/",
+        {
+            "nonce": second.data["nonce"],
+            "result": {"value": 5},
+        },
+        format="json",
+    )
+
+    assert second_result.status_code == 200
+
+    first_worker.status = Worker.Status.OFFLINE
+    first_worker.save(update_fields=["status"])
+
+    recovered = recover_offline_worker_tasks()
+
+    first_instance = TaskInstance.objects.get(pk=first.data["instance_id"])
+    second_instance = TaskInstance.objects.get(pk=second.data["instance_id"])
+
+    task.refresh_from_db()
+
+    assert recovered == 1
+    assert first_instance.status == TaskInstance.Status.EXPIRED
+    assert second_instance.status == TaskInstance.Status.SUBMITTED
+    assert task.status == Task.Status.ACTIVE
