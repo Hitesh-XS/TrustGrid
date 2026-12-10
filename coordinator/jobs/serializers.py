@@ -1,4 +1,5 @@
 from accounts.models import Owner
+from django.conf import settings
 from rest_framework import serializers
 
 from .models import Job
@@ -11,6 +12,11 @@ class JobCreateSerializer(serializers.Serializer):
     )
     name = serializers.CharField(max_length=150, trim_whitespace=True)
     metadata = serializers.JSONField(required=False, default=dict)
+    replication_factor = serializers.IntegerField(
+        min_value=1,
+        required=False,
+        default=1,
+    )
     tasks = serializers.ListField(
         child=serializers.JSONField(),
         min_length=1,
@@ -33,6 +39,16 @@ class JobCreateSerializer(serializers.Serializer):
                 raise serializers.ValidationError(f"Task {index} input must be a JSON object.")
         return value
 
+    def validate_replication_factor(self, value):
+        max_attempts = settings.TRUSTGRID_MAX_TASK_ATTEMPTS
+
+        if value > max_attempts:
+            raise serializers.ValidationError(
+                f"Replication factor cannot exceed the maximum task attempts ({max_attempts})."
+            )
+
+        return value
+
     def validate(self, attrs):
         if not isinstance(attrs.get("metadata", {}), dict):
             raise serializers.ValidationError({"metadata": "Metadata must be a JSON object."})
@@ -49,6 +65,7 @@ class JobDetailSerializer(serializers.ModelSerializer):
             "status",
             "metadata",
             "task_count",
+            "replication_factor",
             "created_at",
         )
         read_only_fields = fields

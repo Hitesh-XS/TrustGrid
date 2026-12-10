@@ -19,6 +19,84 @@ def hash_nonce(nonce):
     return hashlib.sha256(nonce.encode("utf-8")).hexdigest()
 
 
+def update_job_status_if_terminal(job_id, now):
+    """Complete or fail a job when all of its tasks are terminal."""
+    remaining = (
+        Task.objects.filter(job_id=job_id)
+        .exclude(
+            status__in=[
+                Task.Status.COMPLETE,
+                Task.Status.FAILED,
+            ]
+        )
+        .exists()
+    )
+
+    if remaining:
+        return
+
+    has_failed_tasks = Task.objects.filter(
+        job_id=job_id,
+        status=Task.Status.FAILED,
+    ).exists()
+
+    Job.objects.filter(pk=job_id).update(
+        status=Job.Status.FAILED if has_failed_tasks else Job.Status.COMPLETE,
+        updated_at=now,
+    )
+
+
+def settle_task_after_attempt_loss(task, now):
+    """
+    Requeue a task after a lease is lost, or fail it when no
+    further useful attempts can be issued.
+    """
+    if task.status in (Task.Status.COMPLETE, Task.Status.FAILED):
+        return
+
+    has_active_lease = TaskInstance.objects.filter(
+        task_id=task.pk,
+        status__in=[
+            TaskInstance.Status.LEASED,
+            TaskInstance.Status.RUNNING,
+        ],
+    ).exists()
+
+    if has_active_lease:
+        return
+
+    submitted_instances = TaskInstance.objects.filter(
+        task_id=task.pk,
+        status=TaskInstance.Status.SUBMITTED,
+    )
+
+    has_submitted_results = submitted_instances.exists()
+    max_attempts = settings.TRUSTGRID_MAX_TASK_ATTEMPTS
+
+    if task.attempt_count >= max_attempts:
+        if has_submitted_results:
+            submitted_instances.update(
+                status=TaskInstance.Status.INVALID,
+                updated_at=now,
+            )
+
+            TaskValidation.objects.filter(task=task).update(
+                status=TaskValidation.Status.DISPUTED,
+                evaluated_at=now,
+            )
+
+        task.status = Task.Status.FAILED
+        task.save(update_fields=["status", "updated_at"])
+        update_job_status_if_terminal(task.job_id, now)
+        return
+
+    if has_submitted_results:
+        return
+
+    task.status = Task.Status.PENDING
+    task.save(update_fields=["status", "updated_at"])
+
+
 @transaction.atomic
 def lease_next_task(worker):
     now = timezone.now()
@@ -43,24 +121,12 @@ def lease_next_task(worker):
         instance.save(update_fields=["status", "updated_at"])
         affected_task_ids.add(instance.task_id)
 
-    # A task remains active if it still has another active lease
-    # or a submitted result waiting for validation.
-    for task_id in affected_task_ids:
-        has_remaining_attempt = TaskInstance.objects.filter(
-            task_id=task_id,
-            status__in=[
-                TaskInstance.Status.LEASED,
-                TaskInstance.Status.RUNNING,
-                TaskInstance.Status.SUBMITTED,
-                TaskInstance.Status.VALID,
-            ],
-        ).exists()
+    # Re-evaluate tasks whose leases expired.
+    for task_id in sorted(affected_task_ids):
+        task = Task.objects.select_for_update().filter(pk=task_id).first()
 
-        if not has_remaining_attempt:
-            Task.objects.filter(
-                pk=task_id,
-                status=Task.Status.ACTIVE,
-            ).update(status=Task.Status.PENDING)
+        if task is not None:
+            settle_task_after_attempt_loss(task, now)
 
     # Lock candidate tasks individually. Replication slots are
     # counted only after the task row has been locked.
@@ -94,6 +160,11 @@ def lease_next_task(worker):
         )
 
         if task is None:
+            continue
+
+        # Do not issue more leases after the attempt limit.
+        if task.attempt_count >= settings.TRUSTGRID_MAX_TASK_ATTEMPTS:
+            settle_task_after_attempt_loss(task, now)
             continue
 
         replication_factor = task.job.replication_factor
@@ -135,8 +206,9 @@ def lease_next_task(worker):
         lease_expires_at=now + timedelta(seconds=lease_seconds),
     )
 
+    selected_task.attempt_count += 1
     selected_task.status = Task.Status.ACTIVE
-    selected_task.save(update_fields=["status", "updated_at"])
+    selected_task.save(update_fields=["attempt_count", "status", "updated_at"])
 
     Job.objects.filter(pk=selected_task.job_id).update(
         status=Job.Status.ACTIVE,
@@ -184,21 +256,8 @@ def submit_task_result(*, worker, instance_id, nonce, result):
         instance.status = TaskInstance.Status.EXPIRED
         instance.save(update_fields=["status", "updated_at"])
 
-        has_remaining_attempt = TaskInstance.objects.filter(
-            task_id=instance.task_id,
-            status__in=[
-                TaskInstance.Status.LEASED,
-                TaskInstance.Status.RUNNING,
-                TaskInstance.Status.SUBMITTED,
-                TaskInstance.Status.VALID,
-            ],
-        ).exists()
-
-        if not has_remaining_attempt:
-            Task.objects.filter(
-                pk=instance.task_id,
-                status=Task.Status.ACTIVE,
-            ).update(status=Task.Status.PENDING)
+        task = Task.objects.select_for_update().get(pk=instance.task_id)
+        settle_task_after_attempt_loss(task, now)
 
         return instance, "expired"
 
@@ -339,18 +398,24 @@ def submit_task_result(*, worker, instance_id, nonce, result):
             task.save(update_fields=["status", "updated_at"])
 
         elif len(submitted_instances) >= replication_factor:
-            # All requested replicas have submitted, but no quorum
-            # was reached. This task requires manual investigation.
+            # The requested replicas disagree. Invalidate these results
+            # and allow fresh workers to retry while attempts remain.
             all_worker_ids = sorted(str(item.worker_id) for item in submitted_instances)
 
             for submitted_instance in submitted_instances:
                 submitted_instance.status = TaskInstance.Status.INVALID
                 submitted_instance.save(update_fields=["status", "updated_at"])
 
+            attempts_exhausted = task.attempt_count >= settings.TRUSTGRID_MAX_TASK_ATTEMPTS
+
             TaskValidation.objects.update_or_create(
                 task=task,
                 defaults={
-                    "status": TaskValidation.Status.DISPUTED,
+                    "status": (
+                        TaskValidation.Status.DISPUTED
+                        if attempts_exhausted
+                        else TaskValidation.Status.PENDING
+                    ),
                     "platform_class": None,
                     "accepted_result": None,
                     "agreeing_worker_ids": [],
@@ -359,8 +424,10 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                 },
             )
 
-            task.status = Task.Status.FAILED
-            task.save(update_fields=["status", "updated_at"])
+            if attempts_exhausted:
+                task.status = Task.Status.FAILED
+                task.save(update_fields=["status", "updated_at"])
+                update_job_status_if_terminal(task.job_id, now)
 
         else:
             # More replicas are needed before making a final decision.
@@ -442,29 +509,7 @@ def recover_offline_worker_tasks(now=None):
     for task_id in sorted(affected_task_ids):
         task = Task.objects.select_for_update().filter(pk=task_id).first()
 
-        if task is None or task.status in (
-            Task.Status.COMPLETE,
-            Task.Status.FAILED,
-        ):
-            continue
-
-        has_remaining_attempt = TaskInstance.objects.filter(
-            task_id=task_id,
-            status__in=[
-                TaskInstance.Status.LEASED,
-                TaskInstance.Status.RUNNING,
-                TaskInstance.Status.SUBMITTED,
-                TaskInstance.Status.VALID,
-            ],
-        ).exists()
-
-        if not has_remaining_attempt:
-            Task.objects.filter(
-                pk=task_id,
-                status=Task.Status.ACTIVE,
-            ).update(
-                status=Task.Status.PENDING,
-                updated_at=now,
-            )
+        if task is not None:
+            settle_task_after_attempt_loss(task, now)
 
     return len(offline_instances)

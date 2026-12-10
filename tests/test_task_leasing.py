@@ -39,6 +39,7 @@ def test_worker_can_lease_task(tg_worker_client, pending_job):
     instance = TaskInstance.objects.get(pk=response.data["instance_id"])
 
     assert task.status == Task.Status.ACTIVE
+    assert task.attempt_count == 1
     assert instance.status == TaskInstance.Status.LEASED
 
 
@@ -96,6 +97,9 @@ def test_expired_lease_can_be_reassigned(
     instance.refresh_from_db()
     assert instance.status == TaskInstance.Status.EXPIRED
     assert second.data["instance_id"] != instance.id
+
+    task = Task.objects.get(pk=first.data["task_id"])
+    assert task.attempt_count == 2
 
 
 @pytest.mark.django_db

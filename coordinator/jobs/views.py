@@ -22,6 +22,7 @@ class JobCreateView(APIView):
             name=data["name"],
             metadata=data["metadata"],
             task_payloads=data["tasks"],
+            replication_factor=data["replication_factor"],
         )
 
         return Response(
