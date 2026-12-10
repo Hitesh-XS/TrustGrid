@@ -1,0 +1,223 @@
+from datetime import timedelta
+
+import pytest
+from accounts.models import Worker
+from accounts.services import create_worker
+from django.utils import timezone
+from jobs.models import Job, Task
+from rest_framework.test import APIClient
+from scheduler.models import TaskInstance
+from scheduler.services import recover_offline_worker_tasks
+
+
+@pytest.fixture
+def leased_task(tg_worker, tg_worker_client, tg_owner):
+    worker, _ = tg_worker
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Recovery Test Job",
+        task_count=1,
+    )
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"operation": "add", "values": [2, 3]},
+    )
+
+    response = tg_worker_client.post("/api/worker/tasks/lease/")
+    assert response.status_code == 200
+
+    instance = TaskInstance.objects.get(pk=response.data["instance_id"])
+
+    return {
+        "worker": worker,
+        "job": job,
+        "task": task,
+        "instance": instance,
+        "nonce": response.data["nonce"],
+    }
+
+
+@pytest.mark.django_db
+def test_offline_worker_lease_is_recovered(leased_task):
+    worker = leased_task["worker"]
+    task = leased_task["task"]
+    instance = leased_task["instance"]
+
+    worker.status = Worker.Status.OFFLINE
+    worker.save(update_fields=["status"])
+
+    recovered = recover_offline_worker_tasks()
+
+    instance.refresh_from_db()
+    task.refresh_from_db()
+
+    assert recovered == 1
+    assert instance.status == TaskInstance.Status.EXPIRED
+    assert task.status == Task.Status.PENDING
+
+
+@pytest.mark.django_db
+def test_online_worker_lease_is_not_recovered(leased_task):
+    instance = leased_task["instance"]
+
+    recovered = recover_offline_worker_tasks()
+
+    instance.refresh_from_db()
+
+    assert recovered == 0
+    assert instance.status == TaskInstance.Status.LEASED
+
+
+@pytest.mark.django_db
+def test_offline_worker_old_nonce_cannot_submit_after_recovery(
+    leased_task,
+    tg_worker_client,
+):
+    worker = leased_task["worker"]
+    instance = leased_task["instance"]
+
+    worker.status = Worker.Status.OFFLINE
+    worker.save(update_fields=["status"])
+
+    recover_offline_worker_tasks()
+
+    response = tg_worker_client.post(
+        f"/api/worker/tasks/{instance.id}/submit/",
+        {
+            "nonce": leased_task["nonce"],
+            "result": {"value": 5},
+        },
+        format="json",
+    )
+
+    assert response.status_code == 401
+
+
+@pytest.mark.django_db
+def test_recovered_task_can_be_claimed_by_another_worker(
+    leased_task,
+):
+    worker = leased_task["worker"]
+    task = leased_task["task"]
+    old_instance = leased_task["instance"]
+
+    worker.status = Worker.Status.OFFLINE
+    worker.save(update_fields=["status"])
+
+    recover_offline_worker_tasks()
+
+    _, other_key = create_worker(worker.owner, "Recovery Worker")
+
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {other_key}")
+
+    response = client.post("/api/worker/tasks/lease/")
+
+    assert response.status_code == 200
+    assert response.data["task_id"] == task.id
+    assert response.data["instance_id"] != old_instance.id
+
+    old_instance.refresh_from_db()
+
+    assert old_instance.status == TaskInstance.Status.EXPIRED
+
+
+@pytest.mark.django_db
+def test_recovery_preserves_task_with_another_active_replica(
+    tg_owner,
+    tg_worker,
+    tg_worker_client,
+):
+    first_worker, _ = tg_worker
+    second_worker, second_key = create_worker(tg_owner, "Second Replica")
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Replicated Recovery Job",
+        task_count=1,
+        replication_factor=2,
+    )
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"operation": "add", "values": [2, 3]},
+    )
+
+    first = tg_worker_client.post("/api/worker/tasks/lease/")
+    second_client = APIClient()
+    second_client.credentials(HTTP_AUTHORIZATION=f"Bearer {second_key}")
+    second = second_client.post("/api/worker/tasks/lease/")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.data["task_id"] == task.id
+    assert second.data["task_id"] == task.id
+
+    first_instance = TaskInstance.objects.get(pk=first.data["instance_id"])
+    second_instance = TaskInstance.objects.get(pk=second.data["instance_id"])
+
+    first_worker.status = Worker.Status.OFFLINE
+    first_worker.save(update_fields=["status"])
+
+    recovered = recover_offline_worker_tasks()
+
+    first_instance.refresh_from_db()
+    second_instance.refresh_from_db()
+    task.refresh_from_db()
+
+    assert recovered == 1
+    assert first_instance.status == TaskInstance.Status.EXPIRED
+    assert second_instance.status == TaskInstance.Status.LEASED
+    assert task.status == Task.Status.ACTIVE
+
+
+@pytest.mark.django_db
+def test_recovery_uses_supplied_current_time(leased_task):
+    worker = leased_task["worker"]
+    instance = leased_task["instance"]
+
+    worker.status = Worker.Status.OFFLINE
+    worker.save(update_fields=["status"])
+
+    now = timezone.now() + timedelta(seconds=5)
+
+    recovered = recover_offline_worker_tasks(now=now)
+
+    instance.refresh_from_db()
+
+    assert recovered == 1
+    assert instance.status == TaskInstance.Status.EXPIRED
+
+
+@pytest.mark.django_db
+def test_recovered_lease_returns_gone_for_old_result(
+    leased_task,
+    tg_worker_client,
+):
+    worker = leased_task["worker"]
+    instance = leased_task["instance"]
+
+    worker.status = Worker.Status.OFFLINE
+    worker.save(update_fields=["status"])
+
+    recover_offline_worker_tasks()
+
+    # Simulate the worker becoming active again with the same API key.
+    worker.status = Worker.Status.ACTIVE
+    worker.save(update_fields=["status"])
+
+    response = tg_worker_client.post(
+        f"/api/worker/tasks/{instance.id}/submit/",
+        {
+            "nonce": leased_task["nonce"],
+            "result": {"value": 5},
+        },
+        format="json",
+    )
+
+    assert response.status_code == 410
+
+    instance.refresh_from_db()
+    assert instance.status == TaskInstance.Status.EXPIRED

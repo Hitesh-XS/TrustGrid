@@ -49,6 +49,7 @@ class Task(models.Model):
         related_name="tasks",
     )
     sequence = models.PositiveIntegerField()
+    attempt_count = models.PositiveIntegerField(default=0)
     input_payload = models.JSONField()
     status = models.CharField(
         max_length=20,
