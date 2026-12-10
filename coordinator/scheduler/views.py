@@ -1,16 +1,21 @@
-from accounts.authentication import WorkerAuthentication
+
+from django.utils import timezone
 from rest_framework import serializers, status
 from rest_framework.permissions import BasePermission
 from rest_framework.response import Response
 from rest_framework.views import APIView
+
+from accounts.authentication import (
+    WorkerAuthentication,
+    WorkerHeartbeatAuthentication,
+)
+from accounts.models import Worker
 
 from .services import lease_next_task, submit_task_result
 
 
 class IsWorkerAuthenticated(BasePermission):
     def has_permission(self, request, view):
-        from accounts.models import Worker
-
         return isinstance(request.user, Worker)
 
 
@@ -93,20 +98,21 @@ class WorkerResultView(APIView):
 
 
 class WorkerHeartbeatView(APIView):
-    authentication_classes = [WorkerAuthentication]
+    authentication_classes = [WorkerHeartbeatAuthentication]
     permission_classes = [IsWorkerAuthenticated]
 
     def post(self, request):
-        from accounts.models import Worker
-        from django.utils import timezone
-
         now = timezone.now()
 
         updated = Worker.objects.filter(
             pk=request.user.pk,
-            status=Worker.Status.ACTIVE,
+            status__in=(
+                Worker.Status.ACTIVE,
+                Worker.Status.OFFLINE,
+            ),
             owner__is_active=True,
         ).update(
+            status=Worker.Status.ACTIVE,
             last_seen_at=now,
             updated_at=now,
         )
