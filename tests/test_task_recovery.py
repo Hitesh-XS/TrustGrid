@@ -300,3 +300,33 @@ def test_recovery_does_not_fail_task_while_another_replica_is_active(  # noqa: F
     assert recovered == 1
     assert task.status == Task.Status.ACTIVE
     assert job.status == Job.Status.ACTIVE
+
+@pytest.mark.django_db
+def test_repeated_recovery_is_idempotent(leased_task):
+    worker = leased_task["worker"]
+    task = leased_task["task"]
+    instance = leased_task["instance"]
+
+    worker.status = Worker.Status.OFFLINE
+    worker.save(update_fields=["status"])
+
+    # First recovery expires the lease.
+    first_recovery = recover_offline_worker_tasks()
+
+    instance.refresh_from_db()
+    task.refresh_from_db()
+
+    assert first_recovery == 1
+    assert instance.status == TaskInstance.Status.EXPIRED
+    assert task.status == Task.Status.PENDING
+
+    # Repeating recovery must not process the same lease again.
+    second_recovery = recover_offline_worker_tasks()
+
+    instance.refresh_from_db()
+    task.refresh_from_db()
+
+    assert second_recovery == 0
+    assert instance.status == TaskInstance.Status.EXPIRED
+    assert task.status == Task.Status.PENDING
+    assert task.attempt_count == 1
