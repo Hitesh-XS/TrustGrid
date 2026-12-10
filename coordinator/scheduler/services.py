@@ -169,6 +169,9 @@ def submit_task_result(*, worker, instance_id, nonce, result):
     if instance.worker_id != worker.pk:
         return None, "wrong_worker"
 
+    if instance.status == TaskInstance.Status.EXPIRED:
+        return instance, "expired"
+
     if instance.status not in (
         TaskInstance.Status.LEASED,
         TaskInstance.Status.RUNNING,
@@ -406,7 +409,6 @@ def submit_task_result(*, worker, instance_id, nonce, result):
     return instance, None
 
 
-
 @transaction.atomic
 def recover_offline_worker_tasks(now=None):
     """
@@ -438,11 +440,7 @@ def recover_offline_worker_tasks(now=None):
         affected_task_ids.add(instance.task_id)
 
     for task_id in sorted(affected_task_ids):
-        task = (
-            Task.objects.select_for_update()
-            .filter(pk=task_id)
-            .first()
-        )
+        task = Task.objects.select_for_update().filter(pk=task_id).first()
 
         if task is None or task.status in (
             Task.Status.COMPLETE,
