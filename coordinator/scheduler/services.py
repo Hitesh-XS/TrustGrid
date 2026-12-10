@@ -2,6 +2,7 @@ import hashlib
 import secrets
 from datetime import timedelta
 
+from accounts.models import Worker
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
@@ -167,6 +168,9 @@ def submit_task_result(*, worker, instance_id, nonce, result):
 
     if instance.worker_id != worker.pk:
         return None, "wrong_worker"
+
+    if instance.status == TaskInstance.Status.EXPIRED:
+        return instance, "expired"
 
     if instance.status not in (
         TaskInstance.Status.LEASED,
@@ -403,3 +407,64 @@ def submit_task_result(*, worker, instance_id, nonce, result):
     instance.refresh_from_db()
 
     return instance, None
+
+
+@transaction.atomic
+def recover_offline_worker_tasks(now=None):
+    """
+    Expire active task leases belonging to offline workers.
+
+    Return unfinished tasks to PENDING only when no other active
+    or submitted attempt remains.
+    """
+    now = now or timezone.now()
+
+    offline_instances = list(
+        TaskInstance.objects.select_for_update()
+        .filter(
+            worker__status=Worker.Status.OFFLINE,
+            status__in=[
+                TaskInstance.Status.LEASED,
+                TaskInstance.Status.RUNNING,
+            ],
+        )
+        .select_related("task")
+        .order_by("id")
+    )
+
+    affected_task_ids = set()
+
+    for instance in offline_instances:
+        instance.status = TaskInstance.Status.EXPIRED
+        instance.save(update_fields=["status", "updated_at"])
+        affected_task_ids.add(instance.task_id)
+
+    for task_id in sorted(affected_task_ids):
+        task = Task.objects.select_for_update().filter(pk=task_id).first()
+
+        if task is None or task.status in (
+            Task.Status.COMPLETE,
+            Task.Status.FAILED,
+        ):
+            continue
+
+        has_remaining_attempt = TaskInstance.objects.filter(
+            task_id=task_id,
+            status__in=[
+                TaskInstance.Status.LEASED,
+                TaskInstance.Status.RUNNING,
+                TaskInstance.Status.SUBMITTED,
+                TaskInstance.Status.VALID,
+            ],
+        ).exists()
+
+        if not has_remaining_attempt:
+            Task.objects.filter(
+                pk=task_id,
+                status=Task.Status.ACTIVE,
+            ).update(
+                status=Task.Status.PENDING,
+                updated_at=now,
+            )
+
+    return len(offline_instances)
