@@ -19,6 +19,27 @@ from .models import TaskInstance
 def hash_nonce(nonce):
     return hashlib.sha256(nonce.encode("utf-8")).hexdigest()
 
+def expire_golden_assignment(instance, now):
+    """Mark a golden assignment expired when its lease is lost."""
+    GoldenTaskAssignment.objects.filter(
+        task_instance=instance,
+        status=GoldenTaskAssignment.Status.LEASED,
+    ).update(
+        status=GoldenTaskAssignment.Status.EXPIRED,
+        updated_at=now,
+    )
+
+
+def complete_golden_assignment(instance, now):
+    """Mark a golden assignment completed after result submission."""
+    GoldenTaskAssignment.objects.filter(
+        task_instance=instance,
+        status=GoldenTaskAssignment.Status.LEASED,
+    ).update(
+        status=GoldenTaskAssignment.Status.COMPLETED,
+        updated_at=now,
+    )
+
 
 def update_job_status_if_terminal(job_id, now):
     """Complete or fail a job when all of its tasks are terminal."""
