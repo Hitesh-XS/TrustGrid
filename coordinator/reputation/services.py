@@ -1,6 +1,7 @@
 from django.db import transaction
 from scheduler.models import TaskInstance
 from validation.models import GoldenTaskAssignment, TaskValidation
+
 from .models import ReputationEvent, WorkerReputation
 
 ACCEPTED_REWARD = 1
@@ -91,7 +92,6 @@ def record_task_outcome(*, worker, task_instance, accepted):
     )
 
     return reputation, True
-
 
 
 @transaction.atomic
