@@ -11,6 +11,7 @@ from worker.client import CoordinatorClient
 from worker.config import WorkerConfig
 from worker.executor import TaskExecutor
 from worker.runner import WorkerRunner
+from validation.golden import register_golden_task
 
 
 @pytest.fixture
@@ -244,3 +245,48 @@ def test_suspended_or_revoked_worker_cannot_reactivate(
 
     worker.refresh_from_db()
     assert worker.status == worker_status
+
+
+@pytest.mark.django_db(transaction=True)
+def test_worker_lease_does_not_expose_golden_reference(integration_setup):
+    owner, worker, api_key, job = integration_setup
+
+    task = Task.objects.get(job=job, sequence=0)
+
+    reference_result = {
+        "result": 60,
+    }
+
+    register_golden_task(
+        task=task,
+        reference_result=reference_result,
+    )
+
+    application = get_wsgi_application()
+    transport = httpx.WSGITransport(app=application)
+
+    config = WorkerConfig(
+        coordinator_url="http://testserver",
+        api_key=api_key,
+    )
+
+    with CoordinatorClient(config, transport=transport) as client:
+        lease = client.lease_task()
+
+    assert lease is not None
+
+    # Worker receives the task input normally.
+    assert lease["input"] == {
+        "task_type": "math.add",
+        "numbers": [10, 20, 30],
+    }
+
+    # Trusted reference data must never be exposed.
+    assert "reference_result" not in lease
+    assert "golden_reference" not in lease
+    assert reference_result not in lease.values()
+
+    # The reference remains stored on the coordinator.
+    task.refresh_from_db()
+
+    assert task.golden_reference.reference_result == reference_result

@@ -55,7 +55,6 @@ class TaskValidation(models.Model):
         return f"Validation for task {self.task_id}: {self.status}"
 
 
-
 class GoldenTask(models.Model):
     """
     Trusted reference result for a task used to evaluate worker correctness.
