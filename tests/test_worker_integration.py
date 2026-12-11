@@ -5,6 +5,7 @@ from accounts.services import create_worker
 from django.core.wsgi import get_wsgi_application
 from jobs.models import Job, Task
 from jobs.services import create_job
+from rest_framework.test import APIClient
 from scheduler.models import TaskInstance
 from validation.golden import assign_golden_task, register_golden_task
 from validation.models import GoldenTaskAssignment
@@ -393,3 +394,180 @@ def test_ordinary_task_remains_leasable_without_golden_assignment(
         task=task,
         worker=worker,
     ).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_incorrect_golden_result_preserves_other_active_replica(
+    integration_setup,
+):
+    owner, worker, api_key, job = integration_setup
+
+    job.replication_factor = 2
+    job.save(update_fields=["replication_factor"])
+
+    task = Task.objects.get(job=job, sequence=0)
+    golden = register_golden_task(
+        task=task,
+        reference_result={"result": 60},
+    )
+
+    second_worker, second_api_key = create_worker(
+        owner=owner,
+        name="Second Golden Integration Worker",
+    )
+
+    first_assignment = assign_golden_task(
+        golden_task=golden,
+        worker=worker,
+    )
+    second_assignment = assign_golden_task(
+        golden_task=golden,
+        worker=second_worker,
+    )
+
+    first_client = APIClient()
+    first_client.credentials(HTTP_AUTHORIZATION=f"Bearer {api_key}")
+
+    first_lease_response = first_client.post("/api/worker/tasks/lease/")
+    assert first_lease_response.status_code == 200
+    first_lease = first_lease_response.data
+
+    second_client = APIClient()
+    second_client.credentials(
+        HTTP_AUTHORIZATION=f"Bearer {second_api_key}",
+    )
+
+    second_lease_response = second_client.post(
+        "/api/worker/tasks/lease/",
+    )
+
+    assert second_lease_response.status_code == 200
+    second_lease = second_lease_response.data
+    assert second_lease["task_id"] == task.pk
+
+    submit_response = first_client.post(
+        f"/api/worker/tasks/{first_lease['instance_id']}/submit/",
+        {
+            "nonce": first_lease["nonce"],
+            "result": {"result": 999},
+        },
+        format="json",
+    )
+
+    assert submit_response.status_code == 200
+
+    first_instance = TaskInstance.objects.get(
+        pk=first_lease["instance_id"],
+    )
+    task.refresh_from_db()
+    first_assignment.refresh_from_db()
+
+    assert first_instance.status == TaskInstance.Status.INVALID
+    assert first_assignment.status == GoldenTaskAssignment.Status.COMPLETED
+    assert task.status == Task.Status.ACTIVE
+
+    second_assignment.refresh_from_db()
+    task.refresh_from_db()
+
+    assert second_assignment.status == GoldenTaskAssignment.Status.LEASED
+    assert task.status == Task.Status.ACTIVE
+    assert task.attempt_count == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_incorrect_golden_result_requeues_when_no_replica_remains(
+    integration_setup,
+):
+    owner, worker, api_key, job = integration_setup
+
+    job.replication_factor = 2
+    job.save(update_fields=["replication_factor"])
+
+    task = Task.objects.get(job=job, sequence=0)
+    golden = register_golden_task(
+        task=task,
+        reference_result={"result": 60},
+    )
+    assignment = assign_golden_task(
+        golden_task=golden,
+        worker=worker,
+    )
+
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {api_key}")
+
+    lease_response = client.post("/api/worker/tasks/lease/")
+    assert lease_response.status_code == 200
+    lease = lease_response.data
+
+    submit_response = client.post(
+        f"/api/worker/tasks/{lease['instance_id']}/submit/",
+        {
+            "nonce": lease["nonce"],
+            "result": {"result": 999},
+        },
+        format="json",
+    )
+
+    assert submit_response.status_code == 200
+
+    instance = TaskInstance.objects.get(pk=lease["instance_id"])
+    task.refresh_from_db()
+    assignment.refresh_from_db()
+
+    assert instance.status == TaskInstance.Status.INVALID
+    assert assignment.status == GoldenTaskAssignment.Status.COMPLETED
+    assert task.status == Task.Status.PENDING
+    assert task.attempt_count == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_incorrect_golden_result_fails_task_when_attempts_exhausted(
+    integration_setup,
+    settings,
+):
+    owner, worker, api_key, job = integration_setup
+
+    job.replication_factor = 2
+    job.save(update_fields=["replication_factor"])
+
+    settings.TRUSTGRID_MAX_TASK_ATTEMPTS = 1
+
+    task = Task.objects.get(job=job, sequence=0)
+    golden = register_golden_task(
+        task=task,
+        reference_result={"result": 60},
+    )
+    assignment = assign_golden_task(
+        golden_task=golden,
+        worker=worker,
+    )
+
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {api_key}")
+
+    lease_response = client.post("/api/worker/tasks/lease/")
+    assert lease_response.status_code == 200
+    lease = lease_response.data
+
+    submit_response = client.post(
+        f"/api/worker/tasks/{lease['instance_id']}/submit/",
+        {
+            "nonce": lease["nonce"],
+            "result": {"result": 999},
+        },
+        format="json",
+    )
+
+    assert submit_response.status_code == 200
+
+    instance = TaskInstance.objects.get(pk=lease["instance_id"])
+    task.refresh_from_db()
+    job.refresh_from_db()
+    assignment.refresh_from_db()
+
+    assert instance.status == TaskInstance.Status.INVALID
+    assert assignment.status == GoldenTaskAssignment.Status.COMPLETED
+    assert task.status == Task.Status.FAILED
+    assert task.attempt_count == 1
+    assert job.status == Job.Status.FAILED
