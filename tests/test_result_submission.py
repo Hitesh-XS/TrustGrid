@@ -424,3 +424,71 @@ def test_disputed_task_fails_when_max_attempts_are_exhausted(
     assert task.attempt_count == settings.TRUSTGRID_MAX_TASK_ATTEMPTS
     assert task.status == Task.Status.FAILED
     assert job.status == Job.Status.FAILED
+
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        [],
+        ["invalid"],
+        "invalid",
+        123,
+        True,
+    ],
+)
+def test_non_object_result_payload_is_rejected(
+    tg_worker_client,
+    leased_task,
+    result,
+):
+    response = tg_worker_client.post(
+        f"/api/worker/tasks/{leased_task['instance_id']}/submit/",
+        {
+            "nonce": leased_task["nonce"],
+            "result": result,
+        },
+        format="json",
+    )
+
+    assert response.status_code == 400
+
+    instance = TaskInstance.objects.get(
+        pk=leased_task["instance_id"],
+    )
+
+    assert instance.status == TaskInstance.Status.LEASED
+    assert instance.result_payload is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"result": {"value": 30}},
+        {"nonce": "valid-nonce"},
+        {"nonce": 123, "result": {"value": 30}},
+    ],
+)
+def test_incomplete_or_invalid_submission_payload_is_rejected(
+    tg_worker_client,
+    leased_task,
+    payload,
+):
+    response = tg_worker_client.post(
+        f"/api/worker/tasks/{leased_task['instance_id']}/submit/",
+        payload,
+        format="json",
+    )
+
+    assert response.status_code == 400
+
+    instance = TaskInstance.objects.get(
+        pk=leased_task["instance_id"],
+    )
+
+    assert instance.status == TaskInstance.Status.LEASED
+    assert instance.result_payload is None
