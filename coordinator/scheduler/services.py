@@ -5,12 +5,13 @@ from datetime import timedelta
 from accounts.models import Worker
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from jobs.models import Job, Task
 from ledger.services import award_task_reward
 from reputation.services import record_task_outcome
 from validation.engine import ResultSubmission, ValidationPolicy, ValidationStatus, validate_results
-from validation.models import TaskValidation
+from validation.models import GoldenTaskAssignment, TaskValidation
 
 from .models import TaskInstance
 
@@ -144,6 +145,14 @@ def lease_next_task(worker):
             ],
             job__owner__is_active=True,
         )
+        .filter(
+            Q(golden_reference__isnull=True)
+            | Q(
+                golden_reference__assignments__worker=worker,
+                golden_reference__assignments__status=(GoldenTaskAssignment.Status.PENDING),
+            )
+        )
+        .distinct()
         .order_by("created_at", "id")
         .values_list("id", flat=True)
     )
@@ -204,6 +213,15 @@ def lease_next_task(worker):
         worker=worker,
         nonce_hash=hash_nonce(nonce),
         lease_expires_at=now + timedelta(seconds=lease_seconds),
+    )
+    GoldenTaskAssignment.objects.filter(
+        golden_task__task=selected_task,
+        worker=worker,
+        status=GoldenTaskAssignment.Status.PENDING,
+    ).update(
+        task_instance=instance,
+        status=GoldenTaskAssignment.Status.LEASED,
+        updated_at=now,
     )
 
     selected_task.attempt_count += 1

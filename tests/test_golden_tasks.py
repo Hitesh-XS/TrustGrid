@@ -1,8 +1,10 @@
 import pytest
-
+from accounts.models import Worker
+from accounts.services import create_worker
+from django.db import IntegrityError
 from jobs.models import Task
 from jobs.services import create_job
-from validation.golden import register_golden_task
+from validation.golden import assign_golden_task, register_golden_task
 from validation.models import GoldenTask
 
 
@@ -118,10 +120,120 @@ def test_golden_task_rejects_duplicate_registration(golden_task):
         reference_result={"result": 30},
     )
 
-    with pytest.raises(Exception):
+    with pytest.raises(IntegrityError):
         register_golden_task(
             task=golden_task,
             reference_result={"result": 30},
         )
 
     assert GoldenTask.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_assign_golden_task(golden_task, tg_owner):
+    golden = register_golden_task(
+        task=golden_task,
+        reference_result={"result": 30},
+    )
+    worker, _ = create_worker(
+        owner=tg_owner,
+        name="Golden Test Worker",
+    )
+
+    assignment = assign_golden_task(
+        golden_task=golden,
+        worker=worker,
+    )
+
+    assert assignment.golden_task == golden
+    assert assignment.worker == worker
+    assert assignment.task_instance is None
+    assert assignment.status == "pending"
+
+
+@pytest.mark.django_db
+def test_golden_task_cannot_be_assigned_twice_to_same_worker(
+    golden_task,
+    tg_owner,
+):
+    golden = register_golden_task(
+        task=golden_task,
+        reference_result={"result": 30},
+    )
+    worker, _ = create_worker(
+        owner=tg_owner,
+        name="Golden Test Worker",
+    )
+
+    assign_golden_task(golden_task=golden, worker=worker)
+
+    with pytest.raises(IntegrityError):
+        assign_golden_task(golden_task=golden, worker=worker)
+
+    assert golden.assignments.count() == 1
+
+
+@pytest.mark.django_db
+def test_inactive_golden_task_cannot_be_assigned(golden_task, tg_owner):
+    golden = register_golden_task(
+        task=golden_task,
+        reference_result={"result": 30},
+    )
+    golden.is_active = False
+    golden.save(update_fields=["is_active"])
+
+    worker, _ = create_worker(
+        owner=tg_owner,
+        name="Golden Test Worker",
+    )
+
+    with pytest.raises(ValueError, match="not active"):
+        assign_golden_task(golden_task=golden, worker=worker)
+
+    assert golden.assignments.count() == 0
+
+
+@pytest.mark.django_db
+def test_inactive_worker_cannot_receive_golden_assignment(
+    golden_task,
+    tg_owner,
+):
+    golden = register_golden_task(
+        task=golden_task,
+        reference_result={"result": 30},
+    )
+    worker, _ = create_worker(
+        owner=tg_owner,
+        name="Offline Golden Worker",
+    )
+    worker.status = Worker.Status.OFFLINE
+    worker.save(update_fields=["status"])
+
+    with pytest.raises(ValueError, match="Worker must be active"):
+        assign_golden_task(golden_task=golden, worker=worker)
+
+    assert golden.assignments.count() == 0
+
+
+@pytest.mark.django_db
+def test_already_leased_task_cannot_be_assigned_as_golden(
+    golden_task,
+    tg_owner,
+):
+    golden = register_golden_task(
+        task=golden_task,
+        reference_result={"result": 30},
+    )
+    golden_task.status = Task.Status.ACTIVE
+    golden_task.attempt_count = 1
+    golden_task.save(update_fields=["status", "attempt_count"])
+
+    worker, _ = create_worker(
+        owner=tg_owner,
+        name="Golden Test Worker",
+    )
+
+    with pytest.raises(ValueError, match="must not have been leased"):
+        assign_golden_task(golden_task=golden, worker=worker)
+
+    assert golden.assignments.count() == 0
