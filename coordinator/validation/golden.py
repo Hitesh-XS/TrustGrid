@@ -77,9 +77,22 @@ def assign_golden_task(*, golden_task, worker):
     if locked_worker.status != Worker.Status.ACTIVE:
         raise ValueError("Worker must be active.")
 
+    if task.attempt_count >= settings.TRUSTGRID_MAX_TASK_ATTEMPTS:
+        raise ValueError("Golden task has exhausted its maximum attempts.")
+
     has_previous_assignments = GoldenTaskAssignment.objects.filter(
         golden_task=locked_golden_task,
     ).exists()
+
+    # Initial assignment must happen before the task is leased.
+    if not has_previous_assignments and (
+        task.status != Task.Status.PENDING or task.attempt_count != 0
+    ):
+        raise ValueError("Golden task must not have been leased before assignment.")
+
+    # Reassignment is allowed only while the task remains available.
+    if task.status not in (Task.Status.PENDING, Task.Status.ACTIVE):
+        raise ValueError("Golden task is not available for assignment.")
 
     # The initial assignment must happen before the task is leased.
     if not has_previous_assignments and (

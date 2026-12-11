@@ -6,6 +6,10 @@ from jobs.models import Task
 from jobs.services import create_job
 from validation.golden import assign_golden_task, register_golden_task
 from validation.models import GoldenTask, GoldenTaskAssignment
+from datetime import timedelta
+
+from django.utils import timezone
+from scheduler.models import TaskInstance
 
 
 @pytest.fixture
@@ -305,3 +309,140 @@ def test_golden_task_cannot_be_reassigned_when_attempts_are_exhausted(
         )
 
     assert golden.assignments.count() == 0
+
+
+@pytest.mark.django_db
+def test_active_lease_blocks_golden_task_reassignment(golden_task, tg_owner):
+    golden = register_golden_task(
+        task=golden_task,
+        reference_result={"result": 30},
+    )
+
+    first_worker, _ = create_worker(
+        owner=tg_owner,
+        name="First Golden Worker",
+    )
+    second_worker, _ = create_worker(
+        owner=tg_owner,
+        name="Second Golden Worker",
+    )
+
+    assignment = assign_golden_task(
+        golden_task=golden,
+        worker=first_worker,
+    )
+
+    instance = TaskInstance.objects.create(
+        task=golden_task,
+        worker=first_worker,
+        status=TaskInstance.Status.LEASED,
+        nonce_hash="test-active-lease",
+        lease_expires_at=timezone.now() + timedelta(minutes=1),
+    )
+
+    assignment.task_instance = instance
+    assignment.status = GoldenTaskAssignment.Status.EXPIRED
+    assignment.save(update_fields=["task_instance", "status", "updated_at"])
+
+    golden_task.status = Task.Status.ACTIVE
+    golden_task.attempt_count = 1
+    golden_task.save(update_fields=["status", "attempt_count"])
+
+    with pytest.raises(ValueError, match="replication slots"):
+        assign_golden_task(
+            golden_task=golden,
+            worker=second_worker,
+        )
+
+    assert golden.assignments.count() == 1
+
+
+@pytest.mark.django_db
+def test_submitted_result_blocks_golden_task_reassignment(
+    golden_task,
+    tg_owner,
+):
+    golden = register_golden_task(
+        task=golden_task,
+        reference_result={"result": 30},
+    )
+
+    first_worker, _ = create_worker(
+        owner=tg_owner,
+        name="First Golden Worker",
+    )
+    second_worker, _ = create_worker(
+        owner=tg_owner,
+        name="Second Golden Worker",
+    )
+
+    assignment = assign_golden_task(
+        golden_task=golden,
+        worker=first_worker,
+    )
+
+    instance = TaskInstance.objects.create(
+        task=golden_task,
+        worker=first_worker,
+        status=TaskInstance.Status.SUBMITTED,
+        nonce_hash="test-submitted-result",
+        lease_expires_at=timezone.now() + timedelta(minutes=1),
+        result_payload={"result": 30},
+        submitted_at=timezone.now(),
+    )
+
+    assignment.task_instance = instance
+    assignment.status = GoldenTaskAssignment.Status.EXPIRED
+    assignment.save(update_fields=["task_instance", "status", "updated_at"])
+
+    golden_task.status = Task.Status.ACTIVE
+    golden_task.attempt_count = 1
+    golden_task.save(update_fields=["status", "attempt_count"])
+
+    with pytest.raises(ValueError, match="replication slots"):
+        assign_golden_task(
+            golden_task=golden,
+            worker=second_worker,
+        )
+
+    assert golden.assignments.count() == 1
+
+
+@pytest.mark.django_db
+def test_golden_assignments_cannot_exceed_replication_factor(
+    golden_task,
+    tg_owner,
+):
+    golden = register_golden_task(
+        task=golden_task,
+        reference_result={"result": 30},
+    )
+
+    golden_task.job.replication_factor = 2
+    golden_task.job.save(update_fields=["replication_factor"])
+
+    workers = []
+
+    for index in range(3):
+        worker, _ = create_worker(
+            owner=tg_owner,
+            name=f"Golden Replication Worker {index}",
+        )
+        workers.append(worker)
+
+    assign_golden_task(
+        golden_task=golden,
+        worker=workers[0],
+    )
+    assign_golden_task(
+        golden_task=golden,
+        worker=workers[1],
+    )
+
+    with pytest.raises(ValueError, match="replication slots"):
+        assign_golden_task(
+            golden_task=golden,
+            worker=workers[2],
+        )
+
+    assert golden.assignments.count() == 2
