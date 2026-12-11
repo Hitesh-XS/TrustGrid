@@ -424,3 +424,215 @@ def test_disputed_task_fails_when_max_attempts_are_exhausted(
     assert task.attempt_count == settings.TRUSTGRID_MAX_TASK_ATTEMPTS
     assert task.status == Task.Status.FAILED
     assert job.status == Job.Status.FAILED
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "result",
+    [
+        None,
+        [],
+        ["invalid"],
+        "invalid",
+        123,
+        True,
+    ],
+)
+def test_non_object_result_payload_is_rejected(
+    tg_worker_client,
+    leased_task,
+    result,
+):
+    response = tg_worker_client.post(
+        f"/api/worker/tasks/{leased_task['instance_id']}/submit/",
+        {
+            "nonce": leased_task["nonce"],
+            "result": result,
+        },
+        format="json",
+    )
+
+    assert response.status_code == 400
+
+    instance = TaskInstance.objects.get(
+        pk=leased_task["instance_id"],
+    )
+
+    assert instance.status == TaskInstance.Status.LEASED
+    assert instance.result_payload is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"result": {"value": 30}},
+        {"nonce": "valid-nonce"},
+        {"nonce": None, "result": {"value": 30}},
+    ],
+)
+def test_incomplete_or_invalid_submission_payload_is_rejected(
+    tg_worker_client,
+    leased_task,
+    payload,
+):
+    response = tg_worker_client.post(
+        f"/api/worker/tasks/{leased_task['instance_id']}/submit/",
+        payload,
+        format="json",
+    )
+
+    assert response.status_code == 400
+
+    instance = TaskInstance.objects.get(
+        pk=leased_task["instance_id"],
+    )
+
+    assert instance.status == TaskInstance.Status.LEASED
+    assert instance.result_payload is None
+
+
+@pytest.mark.django_db
+def test_unauthenticated_client_cannot_lease_task(tg_owner):
+    from rest_framework.test import APIClient
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Unauthenticated Lease Test",
+        task_count=1,
+    )
+    Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"operation": "add", "values": [10, 20]},
+    )
+
+    response = APIClient().post("/api/worker/tasks/lease/")
+
+    assert response.status_code == 401
+    assert TaskInstance.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_unauthenticated_client_cannot_submit_result(leased_task):
+    from rest_framework.test import APIClient
+
+    response = APIClient().post(
+        f"/api/worker/tasks/{leased_task['instance_id']}/submit/",
+        {
+            "nonce": leased_task["nonce"],
+            "result": {"value": 30},
+        },
+        format="json",
+    )
+
+    assert response.status_code == 401
+
+    instance = TaskInstance.objects.get(
+        pk=leased_task["instance_id"],
+    )
+
+    assert instance.status == TaskInstance.Status.LEASED
+    assert instance.result_payload is None
+
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "worker_status",
+    [
+        "offline",
+        "suspended",
+        "revoked",
+    ],
+)
+def test_inactive_worker_status_cannot_lease_tasks(
+    tg_worker,
+    tg_owner,
+    worker_status,
+):
+    from rest_framework.test import APIClient
+
+    worker, raw_key = tg_worker
+    worker.status = worker_status
+    worker.save(update_fields=["status"])
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Inactive Worker Test",
+        task_count=1,
+    )
+    Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"operation": "add", "values": [10, 20]},
+    )
+
+    client = APIClient()
+    client.credentials(HTTP_AUTHORIZATION=f"Bearer {raw_key}")
+
+    response = client.post("/api/worker/tasks/lease/")
+
+    assert response.status_code == 401
+    assert TaskInstance.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_invalid_api_key_cannot_lease_tasks(tg_worker):
+    from rest_framework.test import APIClient
+
+    _, raw_key = tg_worker
+
+    client = APIClient()
+    client.credentials(
+        HTTP_AUTHORIZATION=f"Bearer {raw_key}wrong",
+    )
+
+    response = client.post("/api/worker/tasks/lease/")
+
+    assert response.status_code == 401
+    assert TaskInstance.objects.count() == 0
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "worker_status",
+    [
+        "offline",
+        "suspended",
+        "revoked",
+    ],
+)
+def test_inactive_worker_status_cannot_submit_results(
+    tg_worker,
+    leased_task,
+    worker_status,
+):
+    from rest_framework.test import APIClient
+
+    worker, _ = tg_worker
+    worker.status = worker_status
+    worker.save(update_fields=["status"])
+
+    client = APIClient()
+    client.credentials(
+        HTTP_AUTHORIZATION=f"Bearer {tg_worker[1]}",
+    )
+
+    response = client.post(
+        f"/api/worker/tasks/{leased_task['instance_id']}/submit/",
+        {
+            "nonce": leased_task["nonce"],
+            "result": {"value": 30},
+        },
+        format="json",
+    )
+
+    assert response.status_code == 401
+
+    instance = TaskInstance.objects.get(
+        pk=leased_task["instance_id"],
+    )
+    assert instance.status == TaskInstance.Status.LEASED
+    assert instance.result_payload is None
