@@ -5,6 +5,7 @@ from accounts.services import create_worker
 from django.core.wsgi import get_wsgi_application
 from jobs.models import Job, Task
 from jobs.services import create_job
+from reputation.models import ReputationEvent, WorkerReputation
 from rest_framework.test import APIClient
 from scheduler.models import TaskInstance
 from validation.golden import assign_golden_task, register_golden_task
@@ -571,3 +572,146 @@ def test_incorrect_golden_result_fails_task_when_attempts_exhausted(
     assert task.status == Task.Status.FAILED
     assert task.attempt_count == 1
     assert job.status == Job.Status.FAILED
+
+
+@pytest.mark.django_db(transaction=True)
+def test_golden_failure_is_penalized_once_when_other_replicas_reach_quorum(
+    integration_setup,
+):
+    owner, golden_worker, golden_api_key, job = integration_setup
+
+    job.replication_factor = 3
+    job.save(update_fields=["replication_factor"])
+
+    task = Task.objects.get(job=job, sequence=0)
+    golden = register_golden_task(
+        task=task,
+        reference_result={"result": 60},
+    )
+
+    workers = [(golden_worker, golden_api_key)]
+
+    for index in range(2):
+        worker, api_key = create_worker(
+            owner=owner,
+            name=f"Quorum Worker {index + 1}",
+        )
+        workers.append((worker, api_key))
+
+    assignments = [
+        assign_golden_task(
+            golden_task=golden,
+            worker=worker,
+        )
+        for worker, _ in workers
+    ]
+
+    clients = []
+
+    # Lease all replicas before submitting any result.
+    for _worker, api_key in workers:
+        client = APIClient()
+        client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {api_key}",
+        )
+
+        lease_response = client.post("/api/worker/tasks/lease/")
+        assert lease_response.status_code == 200
+
+        clients.append((client, lease_response.data))
+
+    # The golden worker submits an incorrect result.
+    golden_client, golden_lease = clients[0]
+
+    golden_response = golden_client.post(
+        f"/api/worker/tasks/{golden_lease['instance_id']}/submit/",
+        {
+            "nonce": golden_lease["nonce"],
+            "result": {"result": 999},
+        },
+        format="json",
+    )
+
+    assert golden_response.status_code == 200
+
+    golden_instance = TaskInstance.objects.get(
+        pk=golden_lease["instance_id"],
+    )
+    golden_worker.refresh_from_db()
+
+    assert golden_instance.status == TaskInstance.Status.INVALID
+    assert golden_worker.reputation.score == 95
+    assert golden_worker.reputation.rejected_tasks == 1
+    assert golden_worker.reputation.accepted_tasks == 0
+
+    # The other two workers submit matching correct results.
+    for client, lease in clients[1:]:
+        response = client.post(
+            f"/api/worker/tasks/{lease['instance_id']}/submit/",
+            {
+                "nonce": lease["nonce"],
+                "result": {"result": 60},
+            },
+            format="json",
+        )
+
+        assert response.status_code == 200
+
+    task.refresh_from_db()
+    job.refresh_from_db()
+
+    assert task.status == Task.Status.COMPLETE
+    assert job.status == Job.Status.COMPLETE
+
+    instances = list(
+        TaskInstance.objects.filter(task=task).order_by("id"),
+    )
+
+    assert len(instances) == 3
+    assert instances[0].status == TaskInstance.Status.INVALID
+    assert all(instance.status == TaskInstance.Status.VALID for instance in instances[1:])
+
+    for worker, _ in workers[1:]:
+        worker.refresh_from_db()
+
+        reputation = WorkerReputation.objects.get(worker=worker)
+
+        assert reputation.score == 101
+        assert reputation.accepted_tasks == 1
+        assert reputation.rejected_tasks == 0
+
+    golden_reputation = WorkerReputation.objects.get(
+        worker=golden_worker,
+    )
+
+    assert golden_reputation.score == 95
+    assert golden_reputation.accepted_tasks == 0
+    assert golden_reputation.rejected_tasks == 1
+
+    events = ReputationEvent.objects.filter(
+        task_instance__task=task,
+    )
+
+    assert events.count() == 3
+    assert (
+        events.filter(
+            worker=golden_worker,
+            outcome=ReputationEvent.Outcome.REJECTED,
+            score_delta=-5,
+        ).count()
+        == 1
+    )
+
+    for worker, _ in workers[1:]:
+        assert (
+            events.filter(
+                worker=worker,
+                outcome=ReputationEvent.Outcome.ACCEPTED,
+                score_delta=1,
+            ).count()
+            == 1
+        )
+
+    for assignment in assignments:
+        assignment.refresh_from_db()
+        assert assignment.status == GoldenTaskAssignment.Status.COMPLETED

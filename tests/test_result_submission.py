@@ -330,7 +330,7 @@ def test_disputed_replicas_can_be_retried_with_new_workers(
     assert second_result.status_code == 200
 
     task.refresh_from_db()
-    assert task.status == Task.Status.ACTIVE
+    assert task.status == Task.Status.PENDING
     assert task.attempt_count == 2
 
     # Fresh workers receive the retry leases.

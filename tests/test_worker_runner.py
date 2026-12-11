@@ -199,6 +199,8 @@ def test_heartbeat_loop_sends_periodic_heartbeats():
 
 
 def test_heartbeat_failure_does_not_stop_heartbeat_loop():
+    second_heartbeat_received = threading.Event()
+
     class FailingHeartbeatClient(FakeCoordinatorClient):
         def heartbeat(self):
             self.heartbeats += 1
@@ -212,6 +214,7 @@ def test_heartbeat_failure_does_not_stop_heartbeat_loop():
                     ),
                 )
 
+            second_heartbeat_received.set()
             return {"status": "ok"}
 
     client = FailingHeartbeatClient()
@@ -229,9 +232,12 @@ def test_heartbeat_failure_does_not_stop_heartbeat_loop():
     )
 
     heartbeat_thread.start()
-    stop_event.wait(0.055)
+
+    received = second_heartbeat_received.wait(timeout=1)
+
     stop_event.set()
     heartbeat_thread.join(timeout=1)
 
     assert not heartbeat_thread.is_alive()
+    assert received
     assert client.heartbeats >= 2
