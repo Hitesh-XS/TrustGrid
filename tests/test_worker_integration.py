@@ -6,12 +6,13 @@ from django.core.wsgi import get_wsgi_application
 from jobs.models import Job, Task
 from jobs.services import create_job
 from scheduler.models import TaskInstance
+from validation.golden import assign_golden_task, register_golden_task
+from validation.models import GoldenTaskAssignment
 
 from worker.client import CoordinatorClient
 from worker.config import WorkerConfig
 from worker.executor import TaskExecutor
 from worker.runner import WorkerRunner
-from validation.golden import register_golden_task
 
 
 @pytest.fixture
@@ -248,18 +249,23 @@ def test_suspended_or_revoked_worker_cannot_reactivate(
 
 
 @pytest.mark.django_db(transaction=True)
-def test_worker_lease_does_not_expose_golden_reference(integration_setup):
+def test_assigned_worker_can_lease_golden_task_without_reference(
+    integration_setup,
+):
     owner, worker, api_key, job = integration_setup
 
     task = Task.objects.get(job=job, sequence=0)
 
-    reference_result = {
-        "result": 60,
-    }
+    reference_result = {"result": 60}
 
-    register_golden_task(
+    golden = register_golden_task(
         task=task,
         reference_result=reference_result,
+    )
+
+    assignment = assign_golden_task(
+        golden_task=golden,
+        worker=worker,
     )
 
     application = get_wsgi_application()
@@ -274,19 +280,116 @@ def test_worker_lease_does_not_expose_golden_reference(integration_setup):
         lease = client.lease_task()
 
     assert lease is not None
-
-    # Worker receives the task input normally.
     assert lease["input"] == {
         "task_type": "math.add",
         "numbers": [10, 20, 30],
     }
 
-    # Trusted reference data must never be exposed.
     assert "reference_result" not in lease
     assert "golden_reference" not in lease
     assert reference_result not in lease.values()
 
-    # The reference remains stored on the coordinator.
-    task.refresh_from_db()
+    assignment.refresh_from_db()
 
+    assert assignment.status == GoldenTaskAssignment.Status.LEASED
+    assert assignment.task_instance_id is not None
+
+    task.refresh_from_db()
     assert task.golden_reference.reference_result == reference_result
+
+
+@pytest.mark.django_db(transaction=True)
+def test_unassigned_worker_cannot_lease_another_workers_golden_task(
+    integration_setup,
+):
+    owner, assigned_worker, assigned_api_key, job = integration_setup
+
+    task = Task.objects.get(job=job, sequence=0)
+
+    golden = register_golden_task(
+        task=task,
+        reference_result={"result": 60},
+    )
+
+    assign_golden_task(
+        golden_task=golden,
+        worker=assigned_worker,
+    )
+
+    other_worker, other_api_key = create_worker(
+        owner=owner,
+        name="Unassigned Worker",
+    )
+
+    application = get_wsgi_application()
+    transport = httpx.WSGITransport(app=application)
+
+    config = WorkerConfig(
+        coordinator_url="http://testserver",
+        api_key=other_api_key,
+    )
+
+    with CoordinatorClient(config, transport=transport) as client:
+        lease = client.lease_task()
+
+    assert lease is None
+    assert not TaskInstance.objects.filter(
+        task=task,
+        worker=other_worker,
+    ).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_unassigned_golden_task_cannot_be_leased(
+    integration_setup,
+):
+    owner, worker, api_key, job = integration_setup
+
+    task = Task.objects.get(job=job, sequence=0)
+
+    register_golden_task(
+        task=task,
+        reference_result={"result": 60},
+    )
+
+    application = get_wsgi_application()
+    transport = httpx.WSGITransport(app=application)
+
+    config = WorkerConfig(
+        coordinator_url="http://testserver",
+        api_key=api_key,
+    )
+
+    with CoordinatorClient(config, transport=transport) as client:
+        lease = client.lease_task()
+
+    assert lease is None
+    assert not TaskInstance.objects.filter(task=task).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_ordinary_task_remains_leasable_without_golden_assignment(
+    integration_setup,
+):
+    owner, worker, api_key, job = integration_setup
+
+    task = Task.objects.get(job=job, sequence=0)
+
+    application = get_wsgi_application()
+    transport = httpx.WSGITransport(app=application)
+
+    config = WorkerConfig(
+        coordinator_url="http://testserver",
+        api_key=api_key,
+    )
+
+    with CoordinatorClient(config, transport=transport) as client:
+        lease = client.lease_task()
+
+    assert lease is not None
+    assert lease["input"] == task.input_payload
+
+    assert TaskInstance.objects.filter(
+        task=task,
+        worker=worker,
+    ).exists()
