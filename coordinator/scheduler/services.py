@@ -19,6 +19,7 @@ from .models import TaskInstance
 def hash_nonce(nonce):
     return hashlib.sha256(nonce.encode("utf-8")).hexdigest()
 
+
 def expire_golden_assignment(instance, now):
     """Mark a golden assignment expired when its lease is lost."""
     GoldenTaskAssignment.objects.filter(
@@ -141,6 +142,9 @@ def lease_next_task(worker):
     for instance in expired_instances:
         instance.status = TaskInstance.Status.EXPIRED
         instance.save(update_fields=["status", "updated_at"])
+
+        expire_golden_assignment(instance, now)
+
         affected_task_ids.add(instance.task_id)
 
     # Re-evaluate tasks whose leases expired.
@@ -295,6 +299,8 @@ def submit_task_result(*, worker, instance_id, nonce, result):
         instance.status = TaskInstance.Status.EXPIRED
         instance.save(update_fields=["status", "updated_at"])
 
+        expire_golden_assignment(instance, now)
+
         task = Task.objects.select_for_update().get(pk=instance.task_id)
         settle_task_after_attempt_loss(task, now)
 
@@ -318,6 +324,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
             "updated_at",
         ]
     )
+    complete_golden_assignment(instance, now)
 
     replication_factor = task.job.replication_factor
 
@@ -543,6 +550,9 @@ def recover_offline_worker_tasks(now=None):
     for instance in offline_instances:
         instance.status = TaskInstance.Status.EXPIRED
         instance.save(update_fields=["status", "updated_at"])
+
+        expire_golden_assignment(instance, now)
+
         affected_task_ids.add(instance.task_id)
 
     for task_id in sorted(affected_task_ids):

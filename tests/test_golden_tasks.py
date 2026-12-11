@@ -5,7 +5,7 @@ from django.db import IntegrityError
 from jobs.models import Task
 from jobs.services import create_job
 from validation.golden import assign_golden_task, register_golden_task
-from validation.models import GoldenTask
+from validation.models import GoldenTask, GoldenTaskAssignment
 
 
 @pytest.fixture
@@ -235,5 +235,73 @@ def test_already_leased_task_cannot_be_assigned_as_golden(
 
     with pytest.raises(ValueError, match="must not have been leased"):
         assign_golden_task(golden_task=golden, worker=worker)
+
+    assert golden.assignments.count() == 0
+
+
+@pytest.mark.django_db
+def test_expired_golden_assignment_can_be_reassigned_to_another_worker(
+    golden_task,
+    tg_owner,
+):
+    golden = register_golden_task(
+        task=golden_task,
+        reference_result={"result": 30},
+    )
+
+    first_worker, _ = create_worker(
+        owner=tg_owner,
+        name="First Golden Worker",
+    )
+    second_worker, _ = create_worker(
+        owner=tg_owner,
+        name="Replacement Golden Worker",
+    )
+
+    first_assignment = assign_golden_task(
+        golden_task=golden,
+        worker=first_worker,
+    )
+
+    first_assignment.status = GoldenTaskAssignment.Status.EXPIRED
+    first_assignment.save(update_fields=["status", "updated_at"])
+
+    golden_task.attempt_count = 1
+    golden_task.save(update_fields=["attempt_count"])
+
+    replacement = assign_golden_task(
+        golden_task=golden,
+        worker=second_worker,
+    )
+
+    assert replacement.worker == second_worker
+    assert replacement.status == GoldenTaskAssignment.Status.PENDING
+    assert golden.assignments.count() == 2
+
+
+@pytest.mark.django_db
+def test_golden_task_cannot_be_reassigned_when_attempts_are_exhausted(
+    golden_task,
+    tg_owner,
+    settings,
+):
+    golden = register_golden_task(
+        task=golden_task,
+        reference_result={"result": 30},
+    )
+
+    worker, _ = create_worker(
+        owner=tg_owner,
+        name="Replacement Golden Worker",
+    )
+
+    golden_task.attempt_count = settings.TRUSTGRID_MAX_TASK_ATTEMPTS
+    golden_task.save(update_fields=["attempt_count"])
+
+    with pytest.raises(ValueError, match="maximum attempts"):
+        assign_golden_task(
+            golden_task=golden,
+            worker=worker,
+        )
 
     assert golden.assignments.count() == 0
