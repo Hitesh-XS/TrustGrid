@@ -1,15 +1,15 @@
+from datetime import timedelta
+
 import pytest
 from accounts.models import Worker
 from accounts.services import create_worker
 from django.db import IntegrityError
+from django.utils import timezone
 from jobs.models import Task
 from jobs.services import create_job
+from scheduler.models import TaskInstance
 from validation.golden import assign_golden_task, register_golden_task
 from validation.models import GoldenTask, GoldenTaskAssignment
-from datetime import timedelta
-
-from django.utils import timezone
-from scheduler.models import TaskInstance
 
 
 @pytest.fixture

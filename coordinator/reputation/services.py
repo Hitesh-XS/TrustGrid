@@ -1,7 +1,6 @@
 from django.db import transaction
 from scheduler.models import TaskInstance
-from validation.models import TaskValidation
-
+from validation.models import GoldenTaskAssignment, TaskValidation
 from .models import ReputationEvent, WorkerReputation
 
 ACCEPTED_REWARD = 1
@@ -86,6 +85,67 @@ def record_task_outcome(*, worker, task_instance, accepted):
         update_fields=[
             "score",
             "accepted_tasks",
+            "rejected_tasks",
+            "updated_at",
+        ],
+    )
+
+    return reputation, True
+
+
+
+@transaction.atomic
+def record_golden_task_failure(*, worker, task_instance):
+    """
+    Record a failed golden-task execution.
+
+    Golden references independently establish correctness, so this
+    does not require an accepted quorum validation.
+    """
+    instance = TaskInstance.objects.select_related("worker", "task").get(
+        pk=task_instance.pk,
+    )
+
+    if instance.worker_id != worker.pk:
+        raise ValueError("Task execution does not belong to this worker.")
+
+    if instance.status != TaskInstance.Status.INVALID:
+        raise ValueError("Golden-task failure requires an invalid execution.")
+
+    assignment_exists = GoldenTaskAssignment.objects.filter(
+        task_instance=instance,
+        worker=worker,
+        status=GoldenTaskAssignment.Status.COMPLETED,
+    ).exists()
+
+    if not assignment_exists:
+        raise ValueError("Execution does not have a completed golden assignment.")
+
+    reputation, _ = WorkerReputation.objects.get_or_create(
+        worker=worker,
+    )
+
+    reputation = WorkerReputation.objects.select_for_update().get(
+        pk=reputation.pk,
+    )
+
+    # Keep reputation updates idempotent.
+    if ReputationEvent.objects.filter(task_instance=instance).exists():
+        return reputation, False
+
+    reputation.score = max(0, reputation.score - REJECTED_PENALTY)
+    reputation.rejected_tasks += 1
+
+    ReputationEvent.objects.create(
+        worker=worker,
+        task_instance=instance,
+        outcome=ReputationEvent.Outcome.REJECTED,
+        score_delta=-REJECTED_PENALTY,
+    )
+
+    reputation.save(
+        update_fields=[
+            "score",
             "rejected_tasks",
             "updated_at",
         ],
