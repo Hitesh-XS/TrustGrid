@@ -9,8 +9,14 @@ from django.db.models import Q
 from django.utils import timezone
 from jobs.models import Job, Task
 from ledger.services import award_task_reward
-from reputation.services import record_task_outcome
-from validation.engine import ResultSubmission, ValidationPolicy, ValidationStatus, validate_results
+from reputation.services import record_golden_task_failure, record_task_outcome
+from validation.engine import (
+    ResultSubmission,
+    ValidationPolicy,
+    ValidationStatus,
+    results_agree,
+    validate_results,
+)
 from validation.models import GoldenTaskAssignment, TaskValidation
 
 from .models import TaskInstance
@@ -39,6 +45,18 @@ def complete_golden_assignment(instance, now):
     ).update(
         status=GoldenTaskAssignment.Status.COMPLETED,
         updated_at=now,
+    )
+
+
+def get_golden_assignment(instance):
+    """Return the completed golden assignment for a submitted instance."""
+    return (
+        GoldenTaskAssignment.objects.select_related("golden_task")
+        .filter(
+            task_instance=instance,
+            status=GoldenTaskAssignment.Status.COMPLETED,
+        )
+        .first()
     )
 
 
@@ -326,6 +344,37 @@ def submit_task_result(*, worker, instance_id, nonce, result):
     )
     complete_golden_assignment(instance, now)
 
+    # Verify golden-task results against the coordinator-only reference.
+    golden_assignment = get_golden_assignment(instance)
+
+    if (
+        golden_assignment is not None
+        and golden_assignment.golden_task.is_active
+        and not results_agree(
+            result,
+            golden_assignment.golden_task.reference_result,
+        )
+    ):
+        instance.status = TaskInstance.Status.INVALID
+        instance.save(update_fields=["status", "updated_at"])
+
+        record_golden_task_failure(
+            worker=instance.worker,
+            task_instance=instance,
+        )
+
+        # A single-replica golden task can be retried immediately.
+        # For replicated tasks, exclude this result and let the remaining
+        # submitted replicas proceed through normal quorum validation.
+        if task.job.replication_factor == 1:
+            settle_task_after_attempt_loss(task, now)
+
+            worker.last_seen_at = now
+            worker.save(update_fields=["last_seen_at", "updated_at"])
+
+            instance.refresh_from_db()
+            return instance, None
+
     replication_factor = task.job.replication_factor
 
     # Single-replica jobs retain the original immediate-acceptance behavior.
@@ -488,6 +537,10 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                     "evaluated_at": now,
                 },
             )
+    # Re-evaluate task availability after every replicated submission.
+    # This requeues tasks with no remaining useful attempts and fails
+    # tasks when their maximum attempt count has been exhausted.
+    settle_task_after_attempt_loss(task, now)
 
     # Update the job only when all its tasks have reached terminal states.
     remaining = (

@@ -1,15 +1,17 @@
+from datetime import timedelta
+
 import pytest
 from accounts.models import Worker
 from accounts.services import create_worker
 from django.db import IntegrityError
+from django.utils import timezone
 from jobs.models import Task
 from jobs.services import create_job
+from reputation.models import ReputationEvent, WorkerReputation
+from reputation.services import record_golden_task_failure
+from scheduler.models import TaskInstance
 from validation.golden import assign_golden_task, register_golden_task
 from validation.models import GoldenTask, GoldenTaskAssignment
-from datetime import timedelta
-
-from django.utils import timezone
-from scheduler.models import TaskInstance
 
 
 @pytest.fixture
@@ -446,3 +448,115 @@ def test_golden_assignments_cannot_exceed_replication_factor(
         )
 
     assert golden.assignments.count() == 2
+
+
+@pytest.fixture
+def golden_failed_execution(golden_task, tg_worker):
+    worker, _ = tg_worker
+
+    golden = register_golden_task(
+        task=golden_task,
+        reference_result={"result": 30},
+    )
+
+    assignment = assign_golden_task(
+        golden_task=golden,
+        worker=worker,
+    )
+
+    instance = TaskInstance.objects.create(
+        task=golden_task,
+        worker=worker,
+        status=TaskInstance.Status.INVALID,
+        nonce_hash="c" * 64,
+        lease_expires_at=timezone.now() + timedelta(minutes=1),
+        result_payload={"result": 999},
+    )
+
+    assignment.task_instance = instance
+    assignment.status = GoldenTaskAssignment.Status.COMPLETED
+    assignment.save(
+        update_fields=["task_instance", "status", "updated_at"],
+    )
+
+    return worker, instance
+
+
+@pytest.mark.django_db
+def test_golden_task_failure_decreases_reputation(golden_failed_execution):
+    worker, instance = golden_failed_execution
+
+    reputation, created = record_golden_task_failure(
+        worker=worker,
+        task_instance=instance,
+    )
+
+    assert created is True
+    assert reputation.score == 95
+    assert reputation.accepted_tasks == 0
+    assert reputation.rejected_tasks == 1
+
+    event = ReputationEvent.objects.get(task_instance=instance)
+    assert event.worker == worker
+    assert event.outcome == ReputationEvent.Outcome.REJECTED
+    assert event.score_delta == -5
+
+
+@pytest.mark.django_db
+def test_duplicate_golden_failure_does_not_penalize_twice(
+    golden_failed_execution,
+):
+    worker, instance = golden_failed_execution
+
+    first, first_created = record_golden_task_failure(
+        worker=worker,
+        task_instance=instance,
+    )
+    second, second_created = record_golden_task_failure(
+        worker=worker,
+        task_instance=instance,
+    )
+
+    assert first_created is True
+    assert second_created is False
+    assert first.pk == second.pk
+    assert second.score == 95
+    assert second.rejected_tasks == 1
+    assert ReputationEvent.objects.filter(task_instance=instance).count() == 1
+
+
+@pytest.mark.django_db
+def test_golden_failure_rejects_another_worker(
+    golden_failed_execution,
+    tg_owner,
+):
+    worker, instance = golden_failed_execution
+    other_worker, _ = create_worker(
+        owner=tg_owner,
+        name="Unrelated Golden Worker",
+    )
+
+    with pytest.raises(ValueError, match="does not belong"):
+        record_golden_task_failure(
+            worker=other_worker,
+            task_instance=instance,
+        )
+
+    assert WorkerReputation.objects.count() == 0
+    assert ReputationEvent.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_golden_failure_requires_invalid_execution(golden_failed_execution):
+    worker, instance = golden_failed_execution
+    instance.status = TaskInstance.Status.SUBMITTED
+    instance.save(update_fields=["status"])
+
+    with pytest.raises(ValueError, match="invalid execution"):
+        record_golden_task_failure(
+            worker=worker,
+            task_instance=instance,
+        )
+
+    assert WorkerReputation.objects.count() == 0
+    assert ReputationEvent.objects.count() == 0
