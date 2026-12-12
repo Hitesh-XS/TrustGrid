@@ -1,4 +1,3 @@
-
 from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.authentication import BasicAuthentication, SessionAuthentication
@@ -36,9 +35,7 @@ class WorkerRiskAssessmentListView(FraudAdminAPIView):
         worker_id = request.query_params.get("worker_id")
 
         if risk_level:
-            valid_levels = {
-                value for value, _ in WorkerRiskAssessment.RiskLevel.choices
-            }
+            valid_levels = {value for value, _ in WorkerRiskAssessment.RiskLevel.choices}
 
             if risk_level not in valid_levels:
                 return Response(

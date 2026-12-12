@@ -1,4 +1,3 @@
-
 from rest_framework import serializers
 
 from fraud.models import WorkerRiskAssessment, WorkerRiskReview
