@@ -25,3 +25,20 @@ class FraudScoringPolicy:
 
 
 DEFAULT_FRAUD_POLICY = FraudScoringPolicy()
+
+
+
+@dataclass(frozen=True)
+class IsolationForestPolicy:
+    """Configuration for cohort-based anomaly detection."""
+
+    n_estimators: int = 200
+    contamination: float | str = "auto"
+    random_state: int = 42
+    min_cohort_size: int = 10
+
+    min_execution_samples: int = 10
+    min_golden_samples: int = 5
+    min_reputation_samples: int = 10
+
+    model_version: str = "isolation-forest-v1"
