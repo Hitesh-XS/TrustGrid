@@ -1,9 +1,14 @@
-
 import pytest
 from django.core.exceptions import ValidationError
-
 from fraud.models import WorkerRiskAssessment
 from fraud.persistence import save_worker_risk_assessment
+from accounts.services import create_worker
+from fraud.services import (
+    persist_worker_cohort_assessments,
+    persist_worker_risk_assessment,
+)
+from jobs.models import Job
+from fraud.policies import IsolationForestPolicy
 
 
 @pytest.fixture
@@ -259,3 +264,18 @@ def test_persistence_does_not_modify_worker(
 
     assert worker.status == original_status
     assert worker.last_seen_at == original_last_seen
+
+
+@pytest.mark.django_db
+def test_persist_worker_risk_assessment_creates_baseline_history(tg_worker):
+    worker, _ = tg_worker
+
+    assessment = persist_worker_risk_assessment(worker=worker)
+
+    assert assessment.worker_id == worker.pk
+    assert assessment.model_version == "baseline-v1"
+    assert assessment.risk_level == "LOW"
+    assert assessment.anomaly_score is None
+    assert assessment.is_anomaly is None
+
+    assert WorkerRiskAssessment.objects.filter(worker=worker).count() == 1

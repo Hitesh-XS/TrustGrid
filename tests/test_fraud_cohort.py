@@ -9,6 +9,8 @@ from jobs.models import Job, Task
 from ledger.models import CreditTransaction
 from reputation.models import ReputationEvent
 from scheduler.models import TaskInstance
+from fraud.models import WorkerRiskAssessment
+from fraud.services import persist_worker_cohort_assessments
 
 
 @pytest.fixture
@@ -183,3 +185,94 @@ def test_cohort_service_uses_requested_window(
 
     assert result["window_days"] == 7
     assert result["detection"]["status"] == "completed"
+
+
+@pytest.mark.django_db
+def test_persist_cohort_assessments_with_completed_anomaly_detection(
+    fraud_workers,
+    fraud_cohort_job,
+):
+    create_worker_history(
+        workers=fraud_workers,
+        job=fraud_cohort_job,
+    )
+
+    result = persist_worker_cohort_assessments(
+        workers=fraud_workers,
+    )
+
+    detection = result["detection"]
+    assessments = result["assessments"]
+
+    assert detection["status"] == "completed"
+    assert len(assessments) == 10
+
+    assert WorkerRiskAssessment.objects.count() == 10
+
+    for assessment in assessments:
+        assert assessment.anomaly_score is not None
+        assert isinstance(assessment.is_anomaly, bool)
+        assert assessment.model_version == (
+            "baseline-v1+isolation-forest-v1"
+        )
+
+
+@pytest.mark.django_db
+def test_persist_cohort_assessments_when_ml_data_is_insufficient(
+    fraud_workers,
+    fraud_cohort_job,
+):
+    create_worker_history(
+        workers=fraud_workers[:9],
+        job=fraud_cohort_job,
+    )
+
+    result = persist_worker_cohort_assessments(
+        workers=fraud_workers,
+    )
+
+    assert result["detection"]["status"] == "insufficient_data"
+    assert len(result["assessments"]) == 10
+    assert WorkerRiskAssessment.objects.count() == 10
+
+    for assessment in result["assessments"]:
+        assert assessment.anomaly_score is None
+        assert assessment.is_anomaly is None
+        assert assessment.model_version == (
+            "baseline-v1+isolation-forest-v1"
+        )
+
+
+@pytest.mark.django_db
+def test_persist_cohort_assessments_includes_ml_excluded_workers(
+    fraud_workers,
+    fraud_cohort_job,
+    tg_owner,
+):
+    create_worker_history(
+        workers=fraud_workers,
+        job=fraud_cohort_job,
+    )
+
+    excluded_worker, _ = create_worker(
+        tg_owner,
+        "Worker excluded from ML cohort",
+    )
+
+    workers = [*fraud_workers, excluded_worker]
+
+    result = persist_worker_cohort_assessments(workers=workers)
+
+    assert result["detection"]["status"] == "completed"
+    assert result["detection"]["cohort_size"] == 10
+    assert excluded_worker.pk in result["detection"]["excluded"]
+
+    assert WorkerRiskAssessment.objects.count() == 11
+
+    excluded_assessment = WorkerRiskAssessment.objects.get(
+        worker=excluded_worker,
+    )
+
+    assert excluded_assessment.risk_level == "LOW"
+    assert excluded_assessment.anomaly_score is None
+    assert excluded_assessment.is_anomaly is None
