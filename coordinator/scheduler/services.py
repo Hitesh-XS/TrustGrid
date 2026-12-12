@@ -5,7 +5,17 @@ from datetime import timedelta
 from accounts.models import Worker
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Exists, OuterRef, Q
+from django.db.models import (
+    Count,
+    Exists,
+    F,
+    IntegerField,
+    OuterRef,
+    Q,
+    Subquery,
+    Value,
+)
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from jobs.models import Job, Task
 from ledger.services import award_task_reward
@@ -196,10 +206,40 @@ def lease_next_task(worker):
         status=GoldenTaskAssignment.Status.PENDING,
     )
 
+    worker_instance_exists = TaskInstance.objects.filter(
+        task_id=OuterRef("pk"),
+        worker=worker,
+    )
+
+    occupied_instance_counts = (
+        TaskInstance.objects.filter(
+            task_id=OuterRef("pk"),
+            status__in=[
+                TaskInstance.Status.LEASED,
+                TaskInstance.Status.RUNNING,
+                TaskInstance.Status.SUBMITTED,
+                TaskInstance.Status.VALID,
+            ],
+        )
+        .order_by()
+        .values("task_id")
+        .annotate(total=Count("id"))
+        .values("total")[:1]
+    )
+
     candidate_task_ids = (
         Task.objects.annotate(
             has_golden_reference=Exists(golden_reference_exists),
             has_pending_golden_assignment=Exists(pending_assignment_exists),
+            has_worker_instance=Exists(worker_instance_exists),
+            occupied_slots=Coalesce(
+                Subquery(
+                    occupied_instance_counts,
+                    output_field=IntegerField(),
+                ),
+                Value(0),
+                output_field=IntegerField(),
+            ),
         )
         .filter(
             status__in=[
@@ -212,13 +252,15 @@ def lease_next_task(worker):
             ],
             job__owner=worker.owner,
             job__owner__is_active=True,
+            occupied_slots__lt=F("job__replication_factor"),
+            has_worker_instance=False,
         )
         .filter(Q(has_golden_reference=False) | Q(has_pending_golden_assignment=True))
         .order_by("created_at", "id")
         .values_list("id", flat=True)
     )
 
-    for task_id in candidate_task_ids:
+    for task_id in candidate_task_ids.iterator(chunk_size=100):
         task = (
             Task.objects.select_for_update(
                 skip_locked=True,
@@ -239,25 +281,30 @@ def lease_next_task(worker):
 
         replication_factor = task.job.replication_factor
 
-        occupied_slots = TaskInstance.objects.filter(
+        slot_counts = TaskInstance.objects.filter(
             task=task,
-            status__in=[
-                TaskInstance.Status.LEASED,
-                TaskInstance.Status.RUNNING,
-                TaskInstance.Status.SUBMITTED,
-                TaskInstance.Status.VALID,
-            ],
-        ).count()
+        ).aggregate(
+            occupied_slots=Count(
+                "id",
+                filter=Q(
+                    status__in=[
+                        TaskInstance.Status.LEASED,
+                        TaskInstance.Status.RUNNING,
+                        TaskInstance.Status.SUBMITTED,
+                        TaskInstance.Status.VALID,
+                    ],
+                ),
+            ),
+            worker_assignments=Count(
+                "id",
+                filter=Q(worker=worker),
+            ),
+        )
 
-        if occupied_slots >= replication_factor:
+        if slot_counts["occupied_slots"] >= replication_factor:
             continue
 
-        already_assigned = TaskInstance.objects.filter(
-            task=task,
-            worker=worker,
-        ).exists()
-
-        if already_assigned:
+        if slot_counts["worker_assignments"] > 0:
             continue
 
         selected_task = task
