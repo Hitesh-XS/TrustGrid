@@ -1,8 +1,6 @@
-
 """Prepare historical worker features for cohort anomaly detection."""
 
 import numpy as np
-
 
 FEATURE_NAMES = (
     "golden_failure_rate",
@@ -91,11 +89,7 @@ def prepare_cohort_features(
 
         worker_id = report.get("worker_id")
 
-        if (
-            isinstance(worker_id, bool)
-            or not isinstance(worker_id, int)
-            or worker_id < 1
-        ):
+        if isinstance(worker_id, bool) or not isinstance(worker_id, int) or worker_id < 1:
             raise ValueError("Each worker report must have a positive integer worker_id.")
 
         if worker_id in seen_worker_ids:
@@ -144,9 +138,7 @@ def prepare_cohort_features(
 
         golden_accuracy = features.get("golden_accuracy")
 
-        golden_available = (
-            golden_samples >= min_golden_samples and golden_accuracy is not None
-        )
+        golden_available = golden_samples >= min_golden_samples and golden_accuracy is not None
 
         if golden_available:
             golden_failure_rate = 1 - _validate_rate(
@@ -169,8 +161,7 @@ def prepare_cohort_features(
         reputation_rate = features.get("reputation_rejection_rate")
 
         reputation_available = (
-            reputation_samples >= min_reputation_samples
-            and reputation_rate is not None
+            reputation_samples >= min_reputation_samples and reputation_rate is not None
         )
 
         if reputation_available:
@@ -194,9 +185,7 @@ def prepare_cohort_features(
         )
 
     available_golden = [
-        row["golden_failure_rate"]
-        for row in prepared
-        if row["golden_failure_rate"] is not None
+        row["golden_failure_rate"] for row in prepared if row["golden_failure_rate"] is not None
     ]
 
     available_reputation = [
@@ -205,12 +194,8 @@ def prepare_cohort_features(
         if row["reputation_rejection_rate"] is not None
     ]
 
-    golden_imputation = (
-        float(np.median(available_golden)) if available_golden else 0.5
-    )
-    reputation_imputation = (
-        float(np.median(available_reputation)) if available_reputation else 0.5
-    )
+    golden_imputation = float(np.median(available_golden)) if available_golden else 0.5
+    reputation_imputation = float(np.median(available_reputation)) if available_reputation else 0.5
 
     matrix_rows = []
 
