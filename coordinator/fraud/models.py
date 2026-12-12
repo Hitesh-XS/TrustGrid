@@ -1,7 +1,8 @@
-
-from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.core.validators import MaxValueValidator, MinValueValidator
+from django.db import models
+from django.db.models import Q
 
 
 class WorkerRiskAssessment(models.Model):
@@ -63,9 +64,16 @@ class WorkerRiskAssessment(models.Model):
             models.Index(fields=["worker", "-created_at"]),
             models.Index(fields=["risk_level", "-created_at"]),
         ]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(risk_score__gte=0, risk_score__lte=100),
+                name="fraud_risk_score_0_100",
+            ),
+            models.CheckConstraint(
+                condition=Q(confidence__gte=0.0, confidence__lte=1.0),
+                name="fraud_confidence_0_1",
+            ),
+        ]
 
     def __str__(self):
-        return (
-            f"Worker {self.worker_id}: "
-            f"{self.risk_level} risk ({self.risk_score})"
-        )
+        return f"Worker {self.worker_id}: {self.risk_level} risk ({self.risk_score})"
