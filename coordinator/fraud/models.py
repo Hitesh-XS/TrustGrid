@@ -1,12 +1,10 @@
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
-from django.core.validators import MaxValueValidator, MinValueValidator
-from django.db import models
 from django.db.models import Q
 
 
 class WorkerRiskAssessment(models.Model):
-    """Immutable historical snapshot of a worker's fraud risk assessment."""
+    """Historical snapshot of a worker's fraud risk assessment."""
 
     class RiskLevel(models.TextChoices):
         LOW = "LOW", "Low"
