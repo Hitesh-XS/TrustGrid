@@ -7,6 +7,7 @@ from reputation.models import ReputationEvent
 from scheduler.models import TaskInstance
 from validation.engine import results_agree
 from validation.models import GoldenTaskAssignment
+from fraud.scoring import calculate_worker_risk
 
 
 def extract_worker_features(*, worker, window_days=30, now=None):
@@ -115,4 +116,29 @@ def extract_worker_features(*, worker, window_days=30, now=None):
         "window_days": window_days,
         "sample_size": execution_count,
         "features": features,
+    }
+
+
+
+def assess_worker_risk(*, worker, window_days=30, now=None):
+    """
+    Extract worker behavior and calculate an explainable risk assessment.
+
+    This function is read-only. It does not modify worker status,
+    reputation, credits, tasks, or any other database records.
+    """
+    feature_report = extract_worker_features(
+        worker=worker,
+        window_days=window_days,
+        now=now,
+    )
+
+    assessment = calculate_worker_risk(feature_report["features"])
+
+    return {
+        "worker_id": feature_report["worker_id"],
+        "window_days": feature_report["window_days"],
+        "sample_size": feature_report["sample_size"],
+        "features": feature_report["features"],
+        "assessment": assessment,
     }

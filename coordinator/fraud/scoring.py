@@ -1,6 +1,6 @@
-import math
-
 """Explainable baseline worker risk scoring."""
+
+import math
 
 from fraud.policies import DEFAULT_FRAUD_POLICY
 
