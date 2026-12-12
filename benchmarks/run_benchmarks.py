@@ -24,11 +24,14 @@ django.setup()
 from accounts.models import Owner  # noqa: E402
 from accounts.services import create_worker  # noqa: E402
 from jobs.services import create_job  # noqa: E402
+from ledger.models import CreditTransaction  # noqa: E402
+from reputation.models import ReputationEvent  # noqa: E402
 from scheduler.models import TaskInstance  # noqa: E402
 from scheduler.services import (  # noqa: E402
     lease_next_task,
     submit_task_result,
 )
+from validation.models import GoldenTaskAssignment  # noqa: E402
 
 
 def percentile(values, percentile_value):
@@ -149,9 +152,7 @@ def run_scheduler_benchmark(*, tasks_per_job, owner, worker):
         submission_elapsed = time.perf_counter() - submission_started
 
         if error_code is not None:
-            raise RuntimeError(
-                f"Result submission failed: {error_code}."
-            )
+            raise RuntimeError(f"Result submission failed: {error_code}.")
 
         if submitted_instance.status != TaskInstance.Status.VALID:
             raise RuntimeError(
@@ -185,9 +186,31 @@ def run_scheduler_benchmark(*, tasks_per_job, owner, worker):
 
     print("\nEnd-to-end service throughput")
     print("------------------------------")
-    print(f"Completed tasks:   {tasks_per_job}")
+    print(f"Completed tasks:    {tasks_per_job}")
     print(f"Total service time: {total_time:.3f} seconds")
-    print(f"Tasks per second:  {tasks_per_job / total_time:.2f}")
+    print(f"Tasks per second:   {tasks_per_job / total_time:.2f}")
+
+
+def cleanup_benchmark_owner(owner):
+    """Delete benchmark data while respecting protected foreign keys."""
+    worker_ids = list(owner.workers.values_list("id", flat=True))
+
+    if worker_ids:
+        instance_ids = list(
+            TaskInstance.objects.filter(worker_id__in=worker_ids).values_list(
+                "id",
+                flat=True,
+            )
+        )
+
+        GoldenTaskAssignment.objects.filter(worker_id__in=worker_ids).delete()
+        CreditTransaction.objects.filter(worker_id__in=worker_ids).delete()
+        ReputationEvent.objects.filter(worker_id__in=worker_ids).delete()
+        TaskInstance.objects.filter(id__in=instance_ids).delete()
+
+        owner.workers.filter(id__in=worker_ids).delete()
+
+    owner.delete()
 
 
 def main():
@@ -223,14 +246,19 @@ def main():
 
     benchmark_id = uuid.uuid4().hex[:12]
 
-    owner = Owner.objects.create(
-        name=f"TrustGrid Benchmark {benchmark_id}",
-        slug=f"trustgrid-benchmark-{benchmark_id}",
+    job_owner = Owner.objects.create(
+        name=f"TrustGrid Job Benchmark {benchmark_id}",
+        slug=f"tg-job-bench-{benchmark_id}",
+    )
+
+    scheduler_owner = Owner.objects.create(
+        name=f"TrustGrid Scheduler Benchmark {benchmark_id}",
+        slug=f"tg-scheduler-bench-{benchmark_id}",
     )
 
     try:
         worker, _ = create_worker(
-            owner,
+            scheduler_owner,
             f"Benchmark Worker {benchmark_id}",
         )
 
@@ -238,17 +266,18 @@ def main():
             iterations=args.iterations,
             warmups=args.warmups,
             tasks_per_job=args.tasks_per_job,
-            owner=owner,
+            owner=job_owner,
         )
 
         run_scheduler_benchmark(
             tasks_per_job=args.tasks_per_job,
-            owner=owner,
+            owner=scheduler_owner,
             worker=worker,
         )
 
     finally:
-        owner.delete()
+        cleanup_benchmark_owner(job_owner)
+        cleanup_benchmark_owner(scheduler_owner)
         print("\nBenchmark-owned data cleaned up.")
 
 
