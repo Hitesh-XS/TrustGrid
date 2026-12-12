@@ -1,3 +1,4 @@
+
 """Run reproducible PostgreSQL-backed TrustGrid benchmarks."""
 
 import argparse
@@ -21,84 +22,172 @@ import django  # noqa: E402
 django.setup()
 
 from accounts.models import Owner  # noqa: E402
+from accounts.services import create_worker  # noqa: E402
 from jobs.services import create_job  # noqa: E402
+from scheduler.models import TaskInstance  # noqa: E402
+from scheduler.services import (  # noqa: E402
+    lease_next_task,
+    submit_task_result,
+)
 
 
 def percentile(values, percentile_value):
     """Return a nearest-rank percentile."""
     ordered = sorted(values)
-    index = max(0, int((percentile_value / 100) * len(ordered) + 0.999999) - 1)
+    index = max(
+        0,
+        int((percentile_value / 100) * len(ordered) + 0.999999) - 1,
+    )
     return ordered[min(index, len(ordered) - 1)]
 
 
-def run_job_creation_benchmark(*, iterations, warmups, tasks_per_job):
+def print_latency_results(title, timings, operations):
+    """Print latency and throughput statistics."""
+    total_time = sum(timings)
+
+    print(f"\n{title}")
+    print("-" * len(title))
+    print(f"Operations:        {operations}")
+    print(f"Median latency:    {statistics.median(timings) * 1000:.2f} ms")
+    print(f"P95 latency:       {percentile(timings, 95) * 1000:.2f} ms")
+    print(f"P99 latency:       {percentile(timings, 99) * 1000:.2f} ms")
+    print(f"Minimum latency:   {min(timings) * 1000:.2f} ms")
+    print(f"Maximum latency:   {max(timings) * 1000:.2f} ms")
+    print(f"Operations/sec:    {operations / total_time:.2f}")
+
+
+def run_job_creation_benchmark(*, iterations, warmups, tasks_per_job, owner):
     """Measure transactional job and bulk task creation."""
-
-    benchmark_id = uuid.uuid4().hex[:12]
-    owner = Owner.objects.create(
-        name=f"TrustGrid Benchmark {benchmark_id}",
-        slug=f"trustgrid-benchmark-{benchmark_id}",
-    )
-
     task_payloads = [
-        {
-            "operation": "add",
-            "values": [index, index + 1],
-        }
+        {"operation": "add", "values": [index, index + 1]}
         for index in range(tasks_per_job)
     ]
 
     timings = []
 
-    try:
-        print("\nJob creation benchmark")
-        print("----------------------")
-        print(f"Warm-up runs:       {warmups}")
-        print(f"Measured runs:      {iterations}")
-        print(f"Tasks per job:      {tasks_per_job}")
+    print("\nJob creation benchmark")
+    print("----------------------")
+    print(f"Warm-up runs:       {warmups}")
+    print(f"Measured runs:      {iterations}")
+    print(f"Tasks per job:      {tasks_per_job}")
 
-        for run_number in range(warmups + iterations):
-            started = time.perf_counter()
+    for run_number in range(warmups + iterations):
+        started = time.perf_counter()
 
-            job = create_job(
-                owner=owner,
-                name=f"Benchmark Job {run_number + 1}",
-                metadata={"benchmark": True},
-                task_payloads=task_payloads,
-                replication_factor=1,
+        job = create_job(
+            owner=owner,
+            name=f"Benchmark Job {run_number + 1}",
+            metadata={"benchmark": True},
+            task_payloads=task_payloads,
+            replication_factor=1,
+        )
+
+        elapsed = time.perf_counter() - started
+
+        if job.tasks.count() != tasks_per_job:
+            raise RuntimeError("Job creation produced an unexpected task count.")
+
+        if run_number >= warmups:
+            timings.append(elapsed)
+
+        print(
+            f"Run {run_number + 1:>3}: "
+            f"{elapsed * 1000:>10.2f} ms"
+            + (" (warm-up)" if run_number < warmups else "")
+        )
+
+    print_latency_results("Job creation results", timings, iterations)
+
+
+def run_scheduler_benchmark(*, tasks_per_job, owner, worker):
+    """Measure real task leasing and result submission services."""
+    job = create_job(
+        owner=owner,
+        name="Scheduler Benchmark Job",
+        metadata={"benchmark": True},
+        task_payloads=[
+            {"operation": "add", "values": [10, 20]}
+            for _ in range(tasks_per_job)
+        ],
+        replication_factor=1,
+    )
+
+    lease_timings = []
+    submission_timings = []
+
+    print("\nScheduler benchmark")
+    print("-------------------")
+    print(f"Tasks:              {tasks_per_job}")
+    print("Replication factor: 1")
+
+    for task_number in range(tasks_per_job):
+        lease_started = time.perf_counter()
+        lease = lease_next_task(worker)
+        lease_elapsed = time.perf_counter() - lease_started
+
+        if lease is None:
+            raise RuntimeError(
+                f"Could not lease benchmark task {task_number + 1}."
             )
 
-            elapsed = time.perf_counter() - started
+        instance, nonce = lease
 
-            if job.tasks.count() != tasks_per_job:
-                raise RuntimeError(f"Expected {tasks_per_job} tasks, created {job.tasks.count()}.")
+        if instance.task.job_id != job.id:
+            raise RuntimeError("Scheduler leased a task from another job.")
 
-            if run_number >= warmups:
-                timings.append(elapsed)
+        lease_timings.append(lease_elapsed)
 
-            print(
-                f"Run {run_number + 1:>3}: "
-                f"{elapsed * 1000:>10.2f} ms" + (" (warm-up)" if run_number < warmups else "")
+        submission_started = time.perf_counter()
+
+        submitted_instance, error_code = submit_task_result(
+            worker=worker,
+            instance_id=instance.pk,
+            nonce=nonce,
+            result={"value": 30},
+        )
+
+        submission_elapsed = time.perf_counter() - submission_started
+
+        if error_code is not None:
+            raise RuntimeError(
+                f"Result submission failed: {error_code}."
             )
 
-        total_time = sum(timings)
-        total_tasks = iterations * tasks_per_job
+        if submitted_instance.status != TaskInstance.Status.VALID:
+            raise RuntimeError(
+                f"Unexpected submitted instance status: "
+                f"{submitted_instance.status}."
+            )
 
-        print("\nResults")
-        print("-------")
-        print(f"Median latency:    {statistics.median(timings) * 1000:.2f} ms")
-        print(f"P95 latency:       {percentile(timings, 95) * 1000:.2f} ms")
-        print(f"P99 latency:       {percentile(timings, 99) * 1000:.2f} ms")
-        print(f"Minimum latency:   {min(timings) * 1000:.2f} ms")
-        print(f"Maximum latency:   {max(timings) * 1000:.2f} ms")
-        print(f"Jobs per second:   {iterations / total_time:.2f}")
-        print(f"Tasks per second:  {total_tasks / total_time:.2f}")
-        print(f"Total tasks:       {total_tasks}")
+        submission_timings.append(submission_elapsed)
 
-    finally:
-        # Delete only this run's uniquely identified benchmark owner.
-        owner.delete()
-        print("\nBenchmark-owned data cleaned up.")
+        if (task_number + 1) % 25 == 0:
+            print(f"Completed {task_number + 1}/{tasks_per_job} tasks")
+
+    job.refresh_from_db()
+
+    if job.status != job.Status.COMPLETE:
+        raise RuntimeError(f"Benchmark job ended with status {job.status}.")
+
+    print_latency_results(
+        "Task leasing results",
+        lease_timings,
+        tasks_per_job,
+    )
+
+    print_latency_results(
+        "Result submission results",
+        submission_timings,
+        tasks_per_job,
+    )
+
+    total_time = sum(lease_timings) + sum(submission_timings)
+
+    print("\nEnd-to-end service throughput")
+    print("------------------------------")
+    print(f"Completed tasks:   {tasks_per_job}")
+    print(f"Total service time: {total_time:.3f} seconds")
+    print(f"Tasks per second:  {tasks_per_job / total_time:.2f}")
 
 
 def main():
@@ -132,11 +221,35 @@ def main():
     if connection.vendor != "postgresql":
         raise RuntimeError("These benchmarks require PostgreSQL.")
 
-    run_job_creation_benchmark(
-        iterations=args.iterations,
-        warmups=args.warmups,
-        tasks_per_job=args.tasks_per_job,
+    benchmark_id = uuid.uuid4().hex[:12]
+
+    owner = Owner.objects.create(
+        name=f"TrustGrid Benchmark {benchmark_id}",
+        slug=f"trustgrid-benchmark-{benchmark_id}",
     )
+
+    try:
+        worker, _ = create_worker(
+            owner,
+            f"Benchmark Worker {benchmark_id}",
+        )
+
+        run_job_creation_benchmark(
+            iterations=args.iterations,
+            warmups=args.warmups,
+            tasks_per_job=args.tasks_per_job,
+            owner=owner,
+        )
+
+        run_scheduler_benchmark(
+            tasks_per_job=args.tasks_per_job,
+            owner=owner,
+            worker=worker,
+        )
+
+    finally:
+        owner.delete()
+        print("\nBenchmark-owned data cleaned up.")
 
 
 if __name__ == "__main__":
