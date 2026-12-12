@@ -7,6 +7,7 @@ from reputation.models import ReputationEvent
 from scheduler.models import TaskInstance
 from validation.engine import results_agree
 from validation.models import GoldenTaskAssignment
+
 from fraud.scoring import calculate_worker_risk
 
 
@@ -117,7 +118,6 @@ def extract_worker_features(*, worker, window_days=30, now=None):
         "sample_size": execution_count,
         "features": features,
     }
-
 
 
 def assess_worker_risk(*, worker, window_days=30, now=None):
