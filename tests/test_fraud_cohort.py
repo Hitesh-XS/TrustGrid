@@ -1,10 +1,8 @@
-
 from datetime import timedelta
 
 import pytest
-from django.utils import timezone
-
 from accounts.services import create_worker
+from django.utils import timezone
 from fraud.policies import IsolationForestPolicy
 from fraud.services import assess_worker_cohort_anomalies
 from jobs.models import Job, Task
@@ -15,10 +13,7 @@ from scheduler.models import TaskInstance
 
 @pytest.fixture
 def fraud_workers(tg_owner):
-    return [
-        create_worker(tg_owner, f"Fraud Cohort Worker {index}")[0]
-        for index in range(10)
-    ]
+    return [create_worker(tg_owner, f"Fraud Cohort Worker {index}")[0] for index in range(10)]
 
 
 @pytest.fixture
@@ -101,10 +96,7 @@ def test_cohort_service_assesses_multiple_workers(
     assert detection["cohort_size"] == 10
     assert len(detection["assessments"]) == 10
 
-    assessed_ids = {
-        item["worker_id"]
-        for item in detection["assessments"]
-    }
+    assessed_ids = {item["worker_id"] for item in detection["assessments"]}
 
     assert assessed_ids == {worker.pk for worker in fraud_workers}
 
@@ -140,15 +132,9 @@ def test_cohort_service_preserves_worker_and_accounting_data(
         job=fraud_cohort_job,
     )
 
-    original_statuses = {
-        worker.pk: worker.status
-        for worker in fraud_workers
-    }
+    original_statuses = {worker.pk: worker.status for worker in fraud_workers}
 
-    original_last_seen = {
-        worker.pk: worker.last_seen_at
-        for worker in fraud_workers
-    }
+    original_last_seen = {worker.pk: worker.last_seen_at for worker in fraud_workers}
 
     original_reputation_events = ReputationEvent.objects.count()
     original_credit_transactions = CreditTransaction.objects.count()
