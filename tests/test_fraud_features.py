@@ -2,8 +2,7 @@ from datetime import timedelta
 
 import pytest
 from django.utils import timezone
-
-from fraud.services import extract_worker_features
+from fraud.services import assess_worker_risk, extract_worker_features
 from jobs.models import Job, Task
 from reputation.models import ReputationEvent
 from scheduler.models import TaskInstance
@@ -126,8 +125,6 @@ def test_golden_accuracy_uses_reference_results(
     fraud_worker,
     fraud_job,
 ):
-    now = timezone.now()
-
     for sequence, result_payload in (
         (1, {"answer": 42}),
         (2, {"answer": 99}),
@@ -138,7 +135,7 @@ def test_golden_accuracy_uses_reference_results(
             sequence=sequence,
             status=TaskInstance.Status.INVALID,
             result_payload=result_payload,
-            submitted_at=now,
+            submitted_at=timezone.now(),
         )
 
         golden_task = GoldenTask.objects.create(
@@ -153,6 +150,8 @@ def test_golden_accuracy_uses_reference_results(
             task_instance=instance,
             status=GoldenTaskAssignment.Status.COMPLETED,
         )
+
+    now = timezone.now()
 
     result = extract_worker_features(
         worker=fraud_worker,
@@ -171,14 +170,12 @@ def test_reputation_outcomes_are_counted_separately(
     fraud_worker,
     fraud_job,
 ):
-    now = timezone.now()
-
     accepted_instance = create_instance(
         worker=fraud_worker,
         job=fraud_job,
         sequence=1,
         status=TaskInstance.Status.VALID,
-        submitted_at=now,
+        submitted_at=timezone.now(),
         result_payload={"answer": 1},
     )
 
@@ -187,7 +184,7 @@ def test_reputation_outcomes_are_counted_separately(
         job=fraud_job,
         sequence=2,
         status=TaskInstance.Status.INVALID,
-        submitted_at=now,
+        submitted_at=timezone.now(),
         result_payload={"answer": 2},
     )
 
@@ -204,6 +201,8 @@ def test_reputation_outcomes_are_counted_separately(
         outcome=ReputationEvent.Outcome.REJECTED,
         score_delta=-5,
     )
+
+    now = timezone.now()
 
     result = extract_worker_features(
         worker=fraud_worker,
@@ -269,3 +268,54 @@ def test_naive_datetime_is_rejected(fraud_worker):
             worker=fraud_worker,
             now=datetime(2026, 1, 1),
         )
+
+
+@pytest.mark.django_db
+def test_assess_worker_risk_combines_features_and_scoring(fraud_worker):
+    result = assess_worker_risk(worker=fraud_worker)
+
+    assert result["worker_id"] == fraud_worker.pk
+    assert result["window_days"] == 30
+    assert result["sample_size"] == 0
+
+    assert "features" in result
+    assert "assessment" in result
+
+    assert result["assessment"]["risk_score"] == 0
+    assert result["assessment"]["risk_level"] == "LOW"
+    assert result["assessment"]["confidence"] == 0
+
+
+@pytest.mark.django_db
+def test_assess_worker_risk_preserves_feature_data(
+    fraud_worker,
+    fraud_job,
+):
+    create_instance(
+        worker=fraud_worker,
+        job=fraud_job,
+        sequence=1,
+        status=TaskInstance.Status.VALID,
+        result_payload={"answer": 42},
+        submitted_at=timezone.now(),
+    )
+
+    result = assess_worker_risk(worker=fraud_worker)
+
+    assert result["features"]["execution_count"] == 1
+    assert result["assessment"]["sample_size"] == 1
+    assert isinstance(result["assessment"]["reasons"], list)
+
+
+@pytest.mark.django_db
+def test_assess_worker_risk_does_not_modify_worker(fraud_worker):
+    original_status = fraud_worker.status
+    original_last_seen = fraud_worker.last_seen_at
+
+    assess_worker_risk(worker=fraud_worker)
+
+    fraud_worker.refresh_from_db()
+
+    assert fraud_worker.status == original_status
+    assert fraud_worker.last_seen_at == original_last_seen
+    assert not hasattr(fraud_worker, "_fraud_assessment_written")

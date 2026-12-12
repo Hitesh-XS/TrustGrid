@@ -53,7 +53,7 @@ INSTALLED_APPS = [
     "ledger.apps.LedgerConfig",
     "telemetry.apps.TelemetryConfig",
     "dashboard.apps.DashboardConfig",
-"fraud.apps.FraudConfig",
+    "fraud.apps.FraudConfig",
 ]
 
 
