@@ -2,12 +2,16 @@
 
 from datetime import timedelta
 
+from django.db import transaction
 from django.utils import timezone
 from reputation.models import ReputationEvent
 from scheduler.models import TaskInstance
 from validation.engine import results_agree
 from validation.models import GoldenTaskAssignment
 
+from fraud.anomaly import detect_cohort_anomalies
+from fraud.persistence import save_worker_risk_assessment
+from fraud.policies import IsolationForestPolicy
 from fraud.scoring import calculate_worker_risk
 
 
@@ -141,4 +145,132 @@ def assess_worker_risk(*, worker, window_days=30, now=None):
         "sample_size": feature_report["sample_size"],
         "features": feature_report["features"],
         "assessment": assessment,
+    }
+
+
+def assess_worker_cohort_anomalies(
+    *,
+    workers,
+    window_days=30,
+    now=None,
+    policy=None,
+):
+    """
+    Extract historical features and detect anomalies across a worker cohort.
+
+    This function is read-only. Anomaly detection is statistical evidence,
+    not proof of fraud. It does not modify worker status, reputation,
+    credits, tasks, or any other database records.
+    """
+    policy = policy or IsolationForestPolicy()
+
+    reports = [
+        extract_worker_features(
+            worker=worker,
+            window_days=window_days,
+            now=now,
+        )
+        for worker in workers
+    ]
+
+    detection = detect_cohort_anomalies(
+        reports,
+        policy=policy,
+    )
+
+    return {
+        "window_days": window_days,
+        "detection": detection,
+    }
+
+
+def persist_worker_risk_assessment(
+    *,
+    worker,
+    window_days=30,
+    now=None,
+    model_version="baseline-v1",
+):
+    """
+    Calculate and persist one worker's baseline risk assessment.
+
+    Every call creates a new historical record.
+    """
+    report = assess_worker_risk(
+        worker=worker,
+        window_days=window_days,
+        now=now,
+    )
+
+    return save_worker_risk_assessment(
+        worker=worker,
+        baseline=report["assessment"],
+        features=report["features"],
+        sample_size=report["sample_size"],
+        model_version=model_version,
+    )
+
+
+@transaction.atomic
+def persist_worker_cohort_assessments(
+    *,
+    workers,
+    window_days=30,
+    now=None,
+    policy=None,
+    baseline_model_version="baseline-v1",
+):
+    """
+    Calculate and persist baseline and available ML assessments for a cohort.
+
+    Workers excluded from anomaly detection still receive baseline
+    assessments. Their anomaly fields remain NULL.
+    """
+    workers = list(workers)
+    policy = policy or IsolationForestPolicy()
+
+    reports = [
+        extract_worker_features(
+            worker=worker,
+            window_days=window_days,
+            now=now,
+        )
+        for worker in workers
+    ]
+
+    detection = detect_cohort_anomalies(
+        reports,
+        policy=policy,
+    )
+
+    anomaly_by_worker = {item["worker_id"]: item for item in detection["assessments"]}
+
+    workers_by_id = {worker.pk: worker for worker in workers}
+
+    model_version = f"{baseline_model_version}+{detection['model_version']}"
+
+    if len(model_version) > 100:
+        raise ValueError("Combined model version cannot exceed 100 characters.")
+
+    saved_assessments = []
+
+    for report in reports:
+        worker_id = report["worker_id"]
+        baseline = calculate_worker_risk(report["features"])
+
+        saved = save_worker_risk_assessment(
+            worker=workers_by_id[worker_id],
+            baseline=baseline,
+            features=report["features"],
+            sample_size=report["sample_size"],
+            model_version=model_version,
+            anomaly=anomaly_by_worker.get(worker_id),
+        )
+
+        saved_assessments.append(saved)
+
+    return {
+        "window_days": window_days,
+        "detection": detection,
+        "assessments": saved_assessments,
     }
