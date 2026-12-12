@@ -2,7 +2,7 @@ import pytest
 from jobs.models import Job, Task
 from ledger.models import CreditTransaction
 from ledger.services import get_worker_credit_balance
-from reputation.models import WorkerReputation
+from reputation.models import ReputationEvent, WorkerReputation
 from scheduler.models import TaskInstance
 
 
@@ -537,7 +537,6 @@ def test_unauthenticated_client_cannot_submit_result(leased_task):
     assert instance.result_payload is None
 
 
-
 @pytest.mark.django_db
 @pytest.mark.parametrize(
     "worker_status",
@@ -636,3 +635,90 @@ def test_inactive_worker_status_cannot_submit_results(
     )
     assert instance.status == TaskInstance.Status.LEASED
     assert instance.result_payload is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "failure_case",
+    [
+        "wrong_nonce",
+        "malformed_result",
+        "expired_lease",
+        "unauthenticated",
+        "wrong_worker",
+    ],
+)
+def test_rejected_submission_never_awards_credits_or_reputation(
+    failure_case,
+    tg_owner,
+    tg_worker,
+    tg_worker_client,
+    leased_task,
+):
+    from datetime import timedelta
+
+    from accounts.services import create_worker
+    from django.utils import timezone
+    from rest_framework.test import APIClient
+
+    worker, _ = tg_worker
+    client = tg_worker_client
+    nonce = leased_task["nonce"]
+    result = {"value": 30}
+
+    if failure_case == "wrong_nonce":
+        nonce = "incorrect-nonce"
+
+    elif failure_case == "malformed_result":
+        result = ["not", "an", "object"]
+
+    elif failure_case == "expired_lease":
+        instance = TaskInstance.objects.get(
+            pk=leased_task["instance_id"],
+        )
+        instance.lease_expires_at = timezone.now() - timedelta(seconds=1)
+        instance.save(update_fields=["lease_expires_at"])
+
+    elif failure_case == "unauthenticated":
+        client = APIClient()
+
+    elif failure_case == "wrong_worker":
+        _, other_key = create_worker(tg_owner, "Unauthorized Submitter")
+        client = APIClient()
+        client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {other_key}",
+        )
+
+    response = client.post(
+        f"/api/worker/tasks/{leased_task['instance_id']}/submit/",
+        {
+            "nonce": nonce,
+            "result": result,
+        },
+        format="json",
+    )
+
+    expected_status = {
+        "wrong_nonce": 403,
+        "malformed_result": 400,
+        "expired_lease": 410,
+        "unauthenticated": 401,
+        "wrong_worker": 403,
+    }
+
+    assert response.status_code == expected_status[failure_case]
+
+    assert not CreditTransaction.objects.filter(
+        task=leased_task["task"],
+    ).exists()
+
+    assert not ReputationEvent.objects.filter(
+        task_instance_id=leased_task["instance_id"],
+    ).exists()
+
+    assert get_worker_credit_balance(worker) == 0
+
+    if WorkerReputation.objects.filter(worker=worker).exists():
+        reputation = WorkerReputation.objects.get(worker=worker)
+        assert reputation.accepted_tasks == 0
+        assert reputation.rejected_tasks == 0
