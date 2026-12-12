@@ -6,7 +6,6 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     initial = True
 
     dependencies = [
@@ -86,15 +85,11 @@ class Migration(migrations.Migration):
                 ],
                 "constraints": [
                     models.CheckConstraint(
-                        condition=models.Q(
-                            ("risk_score__gte", 0), ("risk_score__lte", 100)
-                        ),
+                        condition=models.Q(("risk_score__gte", 0), ("risk_score__lte", 100)),
                         name="fraud_risk_score_0_100",
                     ),
                     models.CheckConstraint(
-                        condition=models.Q(
-                            ("confidence__gte", 0.0), ("confidence__lte", 1.0)
-                        ),
+                        condition=models.Q(("confidence__gte", 0.0), ("confidence__lte", 1.0)),
                         name="fraud_confidence_0_1",
                     ),
                 ],
