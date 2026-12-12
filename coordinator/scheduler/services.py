@@ -142,9 +142,18 @@ def settle_task_after_attempt_loss(task, now):
 def lease_next_task(worker):
     now = timezone.now()
 
-    # Expire leases that were not completed in time.
+    # Expire a bounded batch of overdue leases. skip_locked allows
+    # concurrent schedulers to process different expired instances.
+    expiry_batch_size = max(
+        1,
+        settings.TRUSTGRID_EXPIRY_BATCH_SIZE,
+    )
+
     expired_instances = list(
-        TaskInstance.objects.select_for_update()
+        TaskInstance.objects.select_for_update(
+            skip_locked=True,
+            of=("self",),
+        )
         .filter(
             status__in=[
                 TaskInstance.Status.LEASED,
@@ -152,6 +161,7 @@ def lease_next_task(worker):
             ],
             lease_expires_at__lte=now,
         )
+        .order_by("lease_expires_at", "id")[:expiry_batch_size]
         .select_related("task")
     )
 
