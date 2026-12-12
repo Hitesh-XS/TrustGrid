@@ -7,9 +7,9 @@ from reputation.models import ReputationEvent
 from scheduler.models import TaskInstance
 from validation.engine import results_agree
 from validation.models import GoldenTaskAssignment
+
 from fraud.anomaly import detect_cohort_anomalies
 from fraud.policies import IsolationForestPolicy
-
 from fraud.scoring import calculate_worker_risk
 
 
