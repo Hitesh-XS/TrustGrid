@@ -1,0 +1,137 @@
+
+"""Historical worker behavior feature extraction."""
+
+from datetime import timedelta
+
+from django.utils import timezone
+
+from reputation.models import ReputationEvent
+from scheduler.models import TaskInstance
+from validation.engine import results_agree
+from validation.models import GoldenTaskAssignment
+
+
+def extract_worker_features(*, worker, window_days=30, now=None):
+    """
+    Extract historical behavior features for one worker.
+
+    This function is read-only. It does not modify reputation,
+    task status, credits, or worker status.
+    """
+    if worker.pk is None:
+        raise ValueError("Worker must be saved before feature extraction.")
+
+    if (
+        isinstance(window_days, bool)
+        or not isinstance(window_days, int)
+        or window_days < 1
+    ):
+        raise ValueError("window_days must be a positive integer.")
+
+    now = now or timezone.now()
+
+    if not timezone.is_aware(now):
+        raise ValueError("now must be timezone-aware.")
+
+    cutoff = now - timedelta(days=window_days)
+
+    instances = TaskInstance.objects.filter(
+        worker=worker,
+        created_at__gte=cutoff,
+        created_at__lte=now,
+    )
+
+    execution_count = instances.count()
+
+    submitted_count = instances.filter(
+        submitted_at__isnull=False,
+    ).count()
+
+    invalid_count = instances.filter(
+        status=TaskInstance.Status.INVALID,
+    ).count()
+
+    expired_count = instances.filter(
+        status=TaskInstance.Status.EXPIRED,
+    ).count()
+
+    # Golden assignments are evaluated independently from ordinary
+    # quorum disagreement. Only completed assignments with submitted
+    # results are included in the accuracy denominator.
+    golden_assignments = (
+        GoldenTaskAssignment.objects.select_related(
+            "golden_task",
+            "task_instance",
+        )
+        .filter(
+            worker=worker,
+            status=GoldenTaskAssignment.Status.COMPLETED,
+            assigned_at__gte=cutoff,
+            assigned_at__lte=now,
+            task_instance__submitted_at__isnull=False,
+            task_instance__result_payload__isnull=False,
+        )
+    )
+
+    golden_sample_size = 0
+    golden_correct_count = 0
+
+    for assignment in golden_assignments:
+        golden_sample_size += 1
+
+        if results_agree(
+            assignment.task_instance.result_payload,
+            assignment.golden_task.reference_result,
+        ):
+            golden_correct_count += 1
+
+    reputation_events = ReputationEvent.objects.filter(
+        worker=worker,
+        created_at__gte=cutoff,
+        created_at__lte=now,
+    )
+
+    accepted_outcomes = reputation_events.filter(
+        outcome=ReputationEvent.Outcome.ACCEPTED,
+    ).count()
+
+    rejected_outcomes = reputation_events.filter(
+        outcome=ReputationEvent.Outcome.REJECTED,
+    ).count()
+
+    outcome_count = accepted_outcomes + rejected_outcomes
+
+    features = {
+        "execution_count": execution_count,
+        "submitted_count": submitted_count,
+        "invalid_count": invalid_count,
+        "expired_count": expired_count,
+        "invalid_rate": (
+            invalid_count / execution_count if execution_count else None
+        ),
+        "lease_failure_rate": (
+            expired_count / execution_count if execution_count else None
+        ),
+        "submission_rate": (
+            submitted_count / execution_count if execution_count else None
+        ),
+        "golden_sample_size": golden_sample_size,
+        "golden_correct_count": golden_correct_count,
+        "golden_accuracy": (
+            golden_correct_count / golden_sample_size
+            if golden_sample_size
+            else None
+        ),
+        "accepted_outcomes": accepted_outcomes,
+        "rejected_outcomes": rejected_outcomes,
+        "reputation_rejection_rate": (
+            rejected_outcomes / outcome_count if outcome_count else None
+        ),
+    }
+
+    return {
+        "worker_id": worker.pk,
+        "window_days": window_days,
+        "sample_size": execution_count,
+        "features": features,
+    }
