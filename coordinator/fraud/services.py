@@ -3,7 +3,6 @@
 from datetime import timedelta
 
 from django.utils import timezone
-
 from reputation.models import ReputationEvent
 from scheduler.models import TaskInstance
 from validation.engine import results_agree

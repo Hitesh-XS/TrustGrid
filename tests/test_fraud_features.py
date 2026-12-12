@@ -2,7 +2,6 @@ from datetime import timedelta
 
 import pytest
 from django.utils import timezone
-
 from fraud.services import extract_worker_features
 from jobs.models import Job, Task
 from reputation.models import ReputationEvent
@@ -126,8 +125,6 @@ def test_golden_accuracy_uses_reference_results(
     fraud_worker,
     fraud_job,
 ):
-    now = timezone.now()
-
     for sequence, result_payload in (
         (1, {"answer": 42}),
         (2, {"answer": 99}),
@@ -138,7 +135,7 @@ def test_golden_accuracy_uses_reference_results(
             sequence=sequence,
             status=TaskInstance.Status.INVALID,
             result_payload=result_payload,
-            submitted_at=now,
+            submitted_at=timezone.now(),
         )
 
         golden_task = GoldenTask.objects.create(
@@ -153,6 +150,8 @@ def test_golden_accuracy_uses_reference_results(
             task_instance=instance,
             status=GoldenTaskAssignment.Status.COMPLETED,
         )
+
+    now = timezone.now()
 
     result = extract_worker_features(
         worker=fraud_worker,
@@ -171,14 +170,12 @@ def test_reputation_outcomes_are_counted_separately(
     fraud_worker,
     fraud_job,
 ):
-    now = timezone.now()
-
     accepted_instance = create_instance(
         worker=fraud_worker,
         job=fraud_job,
         sequence=1,
         status=TaskInstance.Status.VALID,
-        submitted_at=now,
+        submitted_at=timezone.now(),
         result_payload={"answer": 1},
     )
 
@@ -187,7 +184,7 @@ def test_reputation_outcomes_are_counted_separately(
         job=fraud_job,
         sequence=2,
         status=TaskInstance.Status.INVALID,
-        submitted_at=now,
+        submitted_at=timezone.now(),
         result_payload={"answer": 2},
     )
 
@@ -204,6 +201,8 @@ def test_reputation_outcomes_are_counted_separately(
         outcome=ReputationEvent.Outcome.REJECTED,
         score_delta=-5,
     )
+
+    now = timezone.now()
 
     result = extract_worker_features(
         worker=fraud_worker,
