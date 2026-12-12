@@ -1,7 +1,7 @@
-
 """Run reproducible PostgreSQL-backed TrustGrid benchmarks."""
 
 import argparse
+import os
 import statistics
 import sys
 import time
@@ -14,12 +14,14 @@ COORDINATOR_ROOT = PROJECT_ROOT / "coordinator"
 if str(COORDINATOR_ROOT) not in sys.path:
     sys.path.insert(0, str(COORDINATOR_ROOT))
 
-import django
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
+
+import django  # noqa: E402
 
 django.setup()
 
-from accounts.models import Owner
-from jobs.services import create_job
+from accounts.models import Owner  # noqa: E402
+from jobs.services import create_job  # noqa: E402
 
 
 def percentile(values, percentile_value):
@@ -69,18 +71,14 @@ def run_job_creation_benchmark(*, iterations, warmups, tasks_per_job):
             elapsed = time.perf_counter() - started
 
             if job.tasks.count() != tasks_per_job:
-                raise RuntimeError(
-                    f"Expected {tasks_per_job} tasks, "
-                    f"created {job.tasks.count()}."
-                )
+                raise RuntimeError(f"Expected {tasks_per_job} tasks, created {job.tasks.count()}.")
 
             if run_number >= warmups:
                 timings.append(elapsed)
 
             print(
                 f"Run {run_number + 1:>3}: "
-                f"{elapsed * 1000:>10.2f} ms"
-                + (" (warm-up)" if run_number < warmups else "")
+                f"{elapsed * 1000:>10.2f} ms" + (" (warm-up)" if run_number < warmups else "")
             )
 
         total_time = sum(timings)
