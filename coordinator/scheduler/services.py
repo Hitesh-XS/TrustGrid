@@ -5,7 +5,7 @@ from datetime import timedelta
 from accounts.models import Worker
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 from jobs.models import Job, Task
 from ledger.services import award_task_reward
@@ -17,7 +17,7 @@ from validation.engine import (
     results_agree,
     validate_results,
 )
-from validation.models import GoldenTaskAssignment, TaskValidation
+from validation.models import GoldenTask, GoldenTaskAssignment, TaskValidation
 
 from .models import TaskInstance
 
@@ -186,8 +186,22 @@ def lease_next_task(worker):
     # counted only after the task row has been locked.
     selected_task = None
 
+    golden_reference_exists = GoldenTask.objects.filter(
+        task_id=OuterRef("pk"),
+    )
+
+    pending_assignment_exists = GoldenTaskAssignment.objects.filter(
+        golden_task__task_id=OuterRef("pk"),
+        worker=worker,
+        status=GoldenTaskAssignment.Status.PENDING,
+    )
+
     candidate_task_ids = (
-        Task.objects.filter(
+        Task.objects.annotate(
+            has_golden_reference=Exists(golden_reference_exists),
+            has_pending_golden_assignment=Exists(pending_assignment_exists),
+        )
+        .filter(
             status__in=[
                 Task.Status.PENDING,
                 Task.Status.ACTIVE,
@@ -199,14 +213,7 @@ def lease_next_task(worker):
             job__owner=worker.owner,
             job__owner__is_active=True,
         )
-        .filter(
-            Q(golden_reference__isnull=True)
-            | Q(
-                golden_reference__assignments__worker=worker,
-                golden_reference__assignments__status=(GoldenTaskAssignment.Status.PENDING),
-            )
-        )
-        .distinct()
+        .filter(Q(has_golden_reference=False) | Q(has_pending_golden_assignment=True))
         .order_by("created_at", "id")
         .values_list("id", flat=True)
     )

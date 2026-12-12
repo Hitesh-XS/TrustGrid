@@ -3,11 +3,15 @@ from datetime import timedelta
 import pytest
 from accounts.models import Worker
 from accounts.services import create_worker
+from django.test import override_settings
 from django.utils import timezone
 from jobs.models import Job, Task
 from rest_framework.test import APIClient
 from scheduler.models import TaskInstance
-from scheduler.services import recover_offline_worker_tasks
+from scheduler.services import (
+    lease_next_task,
+    recover_offline_worker_tasks,
+)
 
 
 @pytest.fixture
@@ -444,3 +448,69 @@ def test_recovery_preserves_task_when_another_replica_submitted(
     assert first_instance.status == TaskInstance.Status.EXPIRED
     assert second_instance.status == TaskInstance.Status.SUBMITTED
     assert task.status == Task.Status.ACTIVE
+
+
+@pytest.mark.django_db
+@override_settings(TRUSTGRID_EXPIRY_BATCH_SIZE=2)
+def test_scheduler_expires_only_one_bounded_batch(tg_owner):
+    from accounts.services import create_worker
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Bounded Expiry Batch Job",
+        task_count=3,
+    )
+
+    tasks = [
+        Task.objects.create(
+            job=job,
+            sequence=index,
+            input_payload={"value": index},
+        )
+        for index in range(3)
+    ]
+
+    worker, _ = create_worker(tg_owner, "Bounded Expiry Worker")
+
+    original_instances = []
+
+    for _ in range(3):
+        leased = lease_next_task(worker)
+        assert leased is not None
+        original_instances.append(leased[0])
+
+    expired_at = timezone.now() - timedelta(minutes=5)
+
+    TaskInstance.objects.filter(
+        pk__in=[instance.pk for instance in original_instances],
+    ).update(lease_expires_at=expired_at)
+
+    # A different worker can claim a task released by the expiry batch.
+    replacement_worker, _ = create_worker(
+        tg_owner,
+        "Bounded Expiry Replacement Worker",
+    )
+
+    replacement = lease_next_task(replacement_worker)
+
+    assert replacement is not None
+    assert replacement[0].task_id == tasks[0].pk
+
+    for instance in original_instances:
+        instance.refresh_from_db()
+
+    assert [instance.status for instance in original_instances].count(
+        TaskInstance.Status.EXPIRED
+    ) == 2
+
+    assert original_instances[0].status == TaskInstance.Status.EXPIRED
+    assert original_instances[1].status == TaskInstance.Status.EXPIRED
+    assert original_instances[2].status == TaskInstance.Status.LEASED
+
+    tasks[0].refresh_from_db()
+    tasks[1].refresh_from_db()
+    tasks[2].refresh_from_db()
+
+    assert tasks[0].attempt_count == 2
+    assert tasks[1].attempt_count == 1
+    assert tasks[2].attempt_count == 1
