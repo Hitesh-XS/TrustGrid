@@ -312,5 +312,3 @@ def test_ten_workers_concurrently_claim_distinct_tasks(tg_owner):
         else:
             assert task.attempt_count == 0
             assert task.status == Task.Status.PENDING
-
-

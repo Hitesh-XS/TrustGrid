@@ -6,7 +6,9 @@ import statistics
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Lock
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 COORDINATOR_ROOT = PROJECT_ROOT / "coordinator"
@@ -20,8 +22,9 @@ import django  # noqa: E402
 
 django.setup()
 
-from accounts.models import Owner  # noqa: E402
+from accounts.models import Owner, Worker  # noqa: E402
 from accounts.services import create_worker  # noqa: E402
+from django.db import close_old_connections  # noqa: E402
 from jobs.services import create_job  # noqa: E402
 from ledger.models import CreditTransaction  # noqa: E402
 from reputation.models import ReputationEvent  # noqa: E402
@@ -182,6 +185,151 @@ def run_scheduler_benchmark(*, tasks_per_job, owner, worker):
     print(f"Tasks per second:   {tasks_per_job / total_time:.2f}")
 
 
+def run_concurrent_scheduler_benchmark(*, tasks_per_job, owner, workers):
+    """Measure scheduler throughput with concurrent workers."""
+
+    worker_count = len(workers)
+
+    if worker_count < 1:
+        raise ValueError("At least one worker is required.")
+
+    job = create_job(
+        owner=owner,
+        name=f"Concurrent Scheduler Benchmark ({worker_count} workers)",
+        metadata={"benchmark": True, "concurrent_workers": worker_count},
+        task_payloads=[{"operation": "add", "values": [10, 20]} for _ in range(tasks_per_job)],
+        replication_factor=1,
+    )
+
+    barrier = Barrier(worker_count)
+    completion_lock = Lock()
+    completed = 0
+
+    def execute_worker(worker_id):
+        nonlocal completed
+
+        close_old_connections()
+
+        lease_timings = []
+        submission_timings = []
+
+        try:
+            worker = Worker.objects.get(pk=worker_id)
+
+            barrier.wait(timeout=30)
+
+            deadline = time.monotonic() + 300
+
+            while True:
+                with completion_lock:
+                    if completed >= tasks_per_job:
+                        break
+
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"Worker {worker_id} timed out during benchmark.")
+
+                lease_started = time.perf_counter()
+                lease = lease_next_task(worker)
+                lease_elapsed = time.perf_counter() - lease_started
+
+                if lease is None:
+                    time.sleep(0.005)
+                    continue
+
+                instance, nonce = lease
+
+                if instance.task.job_id != job.id:
+                    raise RuntimeError("Concurrent scheduler leased a task from another job.")
+
+                lease_timings.append(lease_elapsed)
+
+                submission_started = time.perf_counter()
+
+                submitted_instance, error_code = submit_task_result(
+                    worker=worker,
+                    instance_id=instance.pk,
+                    nonce=nonce,
+                    result={"value": 30},
+                )
+
+                submission_elapsed = time.perf_counter() - submission_started
+
+                if error_code is not None:
+                    raise RuntimeError(f"Worker {worker_id} submission failed: {error_code}.")
+
+                if submitted_instance.status != TaskInstance.Status.VALID:
+                    raise RuntimeError(
+                        f"Unexpected concurrent submission status: {submitted_instance.status}."
+                    )
+
+                submission_timings.append(submission_elapsed)
+
+                with completion_lock:
+                    completed += 1
+
+            return {
+                "lease_timings": lease_timings,
+                "submission_timings": submission_timings,
+            }
+
+        finally:
+            close_old_connections()
+
+    print(f"\nConcurrent scheduler benchmark: {worker_count} workers")
+    print("-" * 55)
+    print(f"Tasks:              {tasks_per_job}")
+    print(f"Workers:            {worker_count}")
+    print("Replication factor: 1")
+
+    started = time.perf_counter()
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = [executor.submit(execute_worker, worker.pk) for worker in workers]
+
+        results = [future.result() for future in futures]
+
+    elapsed = time.perf_counter() - started
+
+    job.refresh_from_db()
+
+    if completed != tasks_per_job:
+        raise RuntimeError(f"Expected {tasks_per_job} completed tasks, got {completed}.")
+
+    if job.status != job.Status.COMPLETE:
+        raise RuntimeError(f"Concurrent benchmark job ended with status {job.status}.")
+
+    valid_instances = TaskInstance.objects.filter(
+        task__job=job,
+        status=TaskInstance.Status.VALID,
+    ).count()
+
+    if valid_instances != tasks_per_job:
+        raise RuntimeError(f"Expected {tasks_per_job} valid instances, got {valid_instances}.")
+
+    lease_timings = [timing for result in results for timing in result["lease_timings"]]
+
+    submission_timings = [timing for result in results for timing in result["submission_timings"]]
+
+    print_latency_results(
+        "Concurrent task leasing",
+        lease_timings,
+        len(lease_timings),
+    )
+
+    print_latency_results(
+        "Concurrent result submission",
+        submission_timings,
+        len(submission_timings),
+    )
+
+    print("\nConcurrent throughput")
+    print("---------------------")
+    print(f"Completed tasks:    {completed}")
+    print(f"Valid instances:    {valid_instances}")
+    print(f"Wall-clock time:    {elapsed:.3f} seconds")
+    print(f"Tasks per second:   {completed / elapsed:.2f}")
+
+
 def cleanup_benchmark_owner(owner):
     """Delete benchmark data while respecting protected foreign keys."""
     worker_ids = list(owner.workers.values_list("id", flat=True))
@@ -253,6 +401,15 @@ def main():
             f"Benchmark Worker {benchmark_id}",
         )
 
+        load_workers = []
+
+        for index in range(20):
+            load_worker, _ = create_worker(
+                scheduler_owner,
+                f"Load Benchmark Worker {index + 1} {benchmark_id}",
+            )
+            load_workers.append(load_worker)
+
         run_job_creation_benchmark(
             iterations=args.iterations,
             warmups=args.warmups,
@@ -265,6 +422,12 @@ def main():
             owner=scheduler_owner,
             worker=worker,
         )
+        for worker_count in (1, 5, 10, 20):
+            run_concurrent_scheduler_benchmark(
+                tasks_per_job=args.tasks_per_job,
+                owner=scheduler_owner,
+                workers=load_workers[:worker_count],
+            )
 
     finally:
         cleanup_benchmark_owner(job_owner)
