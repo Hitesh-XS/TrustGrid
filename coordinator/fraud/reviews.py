@@ -1,4 +1,3 @@
-
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import transaction
@@ -24,9 +23,7 @@ def record_worker_risk_review(
         raise ValidationError("Assessment must be saved before review.")
 
     locked_assessment = (
-        WorkerRiskAssessment.objects.select_for_update()
-        .filter(pk=assessment.pk)
-        .first()
+        WorkerRiskAssessment.objects.select_for_update().filter(pk=assessment.pk).first()
     )
 
     if locked_assessment is None:
@@ -40,9 +37,7 @@ def record_worker_risk_review(
     if not User.objects.filter(pk=reviewer.pk).exists():
         raise ValidationError("Reviewer does not exist.")
 
-    valid_decisions = {
-        value for value, _ in WorkerRiskReview.Decision.choices
-    }
+    valid_decisions = {value for value, _ in WorkerRiskReview.Decision.choices}
 
     if decision not in valid_decisions:
         raise ValidationError("Invalid risk review decision.")
