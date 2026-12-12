@@ -1,4 +1,3 @@
-
 from datetime import timedelta
 
 import pytest
@@ -78,15 +77,13 @@ def test_execution_and_failure_rates_are_calculated(
     fraud_worker,
     fraud_job,
 ):
-    now = timezone.now()
-
     create_instance(
         worker=fraud_worker,
         job=fraud_job,
         sequence=1,
         status=TaskInstance.Status.VALID,
         result_payload={"answer": 1},
-        submitted_at=now,
+        submitted_at=timezone.now(),
     )
 
     create_instance(
@@ -95,7 +92,7 @@ def test_execution_and_failure_rates_are_calculated(
         sequence=2,
         status=TaskInstance.Status.INVALID,
         result_payload={"answer": 2},
-        submitted_at=now,
+        submitted_at=timezone.now(),
     )
 
     create_instance(
@@ -104,6 +101,8 @@ def test_execution_and_failure_rates_are_calculated(
         sequence=3,
         status=TaskInstance.Status.EXPIRED,
     )
+
+    now = timezone.now()
 
     result = extract_worker_features(
         worker=fraud_worker,
