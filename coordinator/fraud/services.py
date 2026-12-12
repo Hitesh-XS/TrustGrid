@@ -2,12 +2,12 @@
 
 from datetime import timedelta
 
+from django.db import transaction
 from django.utils import timezone
 from reputation.models import ReputationEvent
 from scheduler.models import TaskInstance
 from validation.engine import results_agree
 from validation.models import GoldenTaskAssignment
-from django.db import transaction
 
 from fraud.anomaly import detect_cohort_anomalies
 from fraud.persistence import save_worker_risk_assessment
@@ -209,6 +209,7 @@ def persist_worker_risk_assessment(
         sample_size=report["sample_size"],
         model_version=model_version,
     )
+
 
 @transaction.atomic
 def persist_worker_cohort_assessments(

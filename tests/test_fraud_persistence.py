@@ -2,13 +2,9 @@ import pytest
 from django.core.exceptions import ValidationError
 from fraud.models import WorkerRiskAssessment
 from fraud.persistence import save_worker_risk_assessment
-from accounts.services import create_worker
 from fraud.services import (
-    persist_worker_cohort_assessments,
     persist_worker_risk_assessment,
 )
-from jobs.models import Job
-from fraud.policies import IsolationForestPolicy
 
 
 @pytest.fixture

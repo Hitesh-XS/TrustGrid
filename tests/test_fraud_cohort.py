@@ -3,14 +3,13 @@ from datetime import timedelta
 import pytest
 from accounts.services import create_worker
 from django.utils import timezone
+from fraud.models import WorkerRiskAssessment
 from fraud.policies import IsolationForestPolicy
-from fraud.services import assess_worker_cohort_anomalies
+from fraud.services import assess_worker_cohort_anomalies, persist_worker_cohort_assessments
 from jobs.models import Job, Task
 from ledger.models import CreditTransaction
 from reputation.models import ReputationEvent
 from scheduler.models import TaskInstance
-from fraud.models import WorkerRiskAssessment
-from fraud.services import persist_worker_cohort_assessments
 
 
 @pytest.fixture
@@ -212,9 +211,7 @@ def test_persist_cohort_assessments_with_completed_anomaly_detection(
     for assessment in assessments:
         assert assessment.anomaly_score is not None
         assert isinstance(assessment.is_anomaly, bool)
-        assert assessment.model_version == (
-            "baseline-v1+isolation-forest-v1"
-        )
+        assert assessment.model_version == ("baseline-v1+isolation-forest-v1")
 
 
 @pytest.mark.django_db
@@ -238,9 +235,7 @@ def test_persist_cohort_assessments_when_ml_data_is_insufficient(
     for assessment in result["assessments"]:
         assert assessment.anomaly_score is None
         assert assessment.is_anomaly is None
-        assert assessment.model_version == (
-            "baseline-v1+isolation-forest-v1"
-        )
+        assert assessment.model_version == ("baseline-v1+isolation-forest-v1")
 
 
 @pytest.mark.django_db
