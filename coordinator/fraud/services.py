@@ -1,4 +1,3 @@
-
 """Historical worker behavior feature extraction."""
 
 from datetime import timedelta
@@ -21,11 +20,7 @@ def extract_worker_features(*, worker, window_days=30, now=None):
     if worker.pk is None:
         raise ValueError("Worker must be saved before feature extraction.")
 
-    if (
-        isinstance(window_days, bool)
-        or not isinstance(window_days, int)
-        or window_days < 1
-    ):
+    if isinstance(window_days, bool) or not isinstance(window_days, int) or window_days < 1:
         raise ValueError("window_days must be a positive integer.")
 
     now = now or timezone.now()
@@ -58,19 +53,16 @@ def extract_worker_features(*, worker, window_days=30, now=None):
     # Golden assignments are evaluated independently from ordinary
     # quorum disagreement. Only completed assignments with submitted
     # results are included in the accuracy denominator.
-    golden_assignments = (
-        GoldenTaskAssignment.objects.select_related(
-            "golden_task",
-            "task_instance",
-        )
-        .filter(
-            worker=worker,
-            status=GoldenTaskAssignment.Status.COMPLETED,
-            assigned_at__gte=cutoff,
-            assigned_at__lte=now,
-            task_instance__submitted_at__isnull=False,
-            task_instance__result_payload__isnull=False,
-        )
+    golden_assignments = GoldenTaskAssignment.objects.select_related(
+        "golden_task",
+        "task_instance",
+    ).filter(
+        worker=worker,
+        status=GoldenTaskAssignment.Status.COMPLETED,
+        assigned_at__gte=cutoff,
+        assigned_at__lte=now,
+        task_instance__submitted_at__isnull=False,
+        task_instance__result_payload__isnull=False,
     )
 
     golden_sample_size = 0
@@ -106,27 +98,17 @@ def extract_worker_features(*, worker, window_days=30, now=None):
         "submitted_count": submitted_count,
         "invalid_count": invalid_count,
         "expired_count": expired_count,
-        "invalid_rate": (
-            invalid_count / execution_count if execution_count else None
-        ),
-        "lease_failure_rate": (
-            expired_count / execution_count if execution_count else None
-        ),
-        "submission_rate": (
-            submitted_count / execution_count if execution_count else None
-        ),
+        "invalid_rate": (invalid_count / execution_count if execution_count else None),
+        "lease_failure_rate": (expired_count / execution_count if execution_count else None),
+        "submission_rate": (submitted_count / execution_count if execution_count else None),
         "golden_sample_size": golden_sample_size,
         "golden_correct_count": golden_correct_count,
         "golden_accuracy": (
-            golden_correct_count / golden_sample_size
-            if golden_sample_size
-            else None
+            golden_correct_count / golden_sample_size if golden_sample_size else None
         ),
         "accepted_outcomes": accepted_outcomes,
         "rejected_outcomes": rejected_outcomes,
-        "reputation_rejection_rate": (
-            rejected_outcomes / outcome_count if outcome_count else None
-        ),
+        "reputation_rejection_rate": (rejected_outcomes / outcome_count if outcome_count else None),
     }
 
     return {
