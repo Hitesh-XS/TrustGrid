@@ -1,4 +1,3 @@
-
 import pytest
 from fraud.anomaly import detect_cohort_anomalies
 from fraud.policies import IsolationForestPolicy
@@ -75,10 +74,7 @@ def test_detects_anomalous_worker_in_synthetic_cohort():
     assert result["status"] == "completed"
     assert result["cohort_size"] == 21
 
-    assessments = {
-        item["worker_id"]: item
-        for item in result["assessments"]
-    }
+    assessments = {item["worker_id"]: item for item in result["assessments"]}
 
     assert assessments[21]["is_anomaly"] is True
     assert assessments[21]["anomaly_score"] > 0
@@ -108,10 +104,7 @@ def test_detection_is_deterministic():
 
 
 def test_workers_with_insufficient_history_are_excluded():
-    reports = [
-        make_report(worker_id)
-        for worker_id in range(1, 11)
-    ]
+    reports = [make_report(worker_id) for worker_id in range(1, 11)]
 
     reports.append(make_report(11, execution_count=5))
 
@@ -126,10 +119,7 @@ def test_workers_with_insufficient_history_are_excluded():
 
 
 def test_missing_evidence_does_not_crash_detector():
-    reports = [
-        make_report(worker_id)
-        for worker_id in range(1, 11)
-    ]
+    reports = [make_report(worker_id) for worker_id in range(1, 11)]
 
     reports[0]["features"]["golden_sample_size"] = 0
     reports[0]["features"]["golden_accuracy"] = None

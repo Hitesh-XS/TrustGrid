@@ -7,6 +7,8 @@ from reputation.models import ReputationEvent
 from scheduler.models import TaskInstance
 from validation.engine import results_agree
 from validation.models import GoldenTaskAssignment
+from fraud.anomaly import detect_cohort_anomalies
+from fraud.policies import IsolationForestPolicy
 
 from fraud.scoring import calculate_worker_risk
 
@@ -141,4 +143,40 @@ def assess_worker_risk(*, worker, window_days=30, now=None):
         "sample_size": feature_report["sample_size"],
         "features": feature_report["features"],
         "assessment": assessment,
+    }
+
+
+def assess_worker_cohort_anomalies(
+    *,
+    workers,
+    window_days=30,
+    now=None,
+    policy=None,
+):
+    """
+    Extract historical features and detect anomalies across a worker cohort.
+
+    This function is read-only. Anomaly detection is statistical evidence,
+    not proof of fraud. It does not modify worker status, reputation,
+    credits, tasks, or any other database records.
+    """
+    policy = policy or IsolationForestPolicy()
+
+    reports = [
+        extract_worker_features(
+            worker=worker,
+            window_days=window_days,
+            now=now,
+        )
+        for worker in workers
+    ]
+
+    detection = detect_cohort_anomalies(
+        reports,
+        policy=policy,
+    )
+
+    return {
+        "window_days": window_days,
+        "detection": detection,
     }

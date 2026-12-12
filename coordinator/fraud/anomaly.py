@@ -1,4 +1,3 @@
-
 """Unsupervised cohort anomaly detection using Isolation Forest."""
 
 import math
@@ -27,10 +26,7 @@ def _validate_policy(policy):
     ):
         raise ValueError("min_cohort_size must be an integer of at least 2.")
 
-    if (
-        isinstance(policy.random_state, bool)
-        or not isinstance(policy.random_state, int)
-    ):
+    if isinstance(policy.random_state, bool) or not isinstance(policy.random_state, int):
         raise ValueError("random_state must be an integer.")
 
     if policy.contamination != "auto":
@@ -40,9 +36,7 @@ def _validate_policy(policy):
             or not math.isfinite(policy.contamination)
             or not 0 < policy.contamination <= 0.5
         ):
-            raise ValueError(
-                "contamination must be 'auto' or a number in (0, 0.5]."
-            )
+            raise ValueError("contamination must be 'auto' or a number in (0, 0.5].")
 
     if not isinstance(policy.model_version, str) or not policy.model_version.strip():
         raise ValueError("model_version must be a non-empty string.")

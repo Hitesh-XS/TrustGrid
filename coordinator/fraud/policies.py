@@ -27,7 +27,6 @@ class FraudScoringPolicy:
 DEFAULT_FRAUD_POLICY = FraudScoringPolicy()
 
 
-
 @dataclass(frozen=True)
 class IsolationForestPolicy:
     """Configuration for cohort-based anomaly detection."""
