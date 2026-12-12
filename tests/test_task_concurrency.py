@@ -240,3 +240,75 @@ def test_worker_cannot_lease_task_while_recovery_is_settling(tg_owner, monkeypat
 
     task.refresh_from_db()
     assert task.attempt_count == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_ten_workers_concurrently_claim_distinct_tasks(tg_owner):
+    worker_count = 10
+    task_count = 20
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Concurrent Scheduler Load Job",
+        task_count=task_count,
+        replication_factor=1,
+    )
+
+    tasks = [
+        Task.objects.create(
+            job=job,
+            sequence=index,
+            input_payload={"value": index},
+        )
+        for index in range(task_count)
+    ]
+
+    workers = [
+        create_worker(tg_owner, f"Load Test Worker {index}")[0] for index in range(worker_count)
+    ]
+
+    barrier = Barrier(worker_count)
+
+    def claim(worker_id):
+        close_old_connections()
+
+        try:
+            from accounts.models import Worker
+
+            worker = Worker.objects.get(pk=worker_id)
+
+            barrier.wait(timeout=15)
+
+            leased = lease_next_task(worker)
+
+            if leased is None:
+                return None
+
+            instance, _ = leased
+            return instance.task_id, instance.id
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = [executor.submit(claim, worker.id) for worker in workers]
+        results = [future.result() for future in futures]
+
+    successful_claims = [result for result in results if result is not None]
+
+    claimed_task_ids = [task_id for task_id, _ in successful_claims]
+
+    instance_ids = [instance_id for _, instance_id in successful_claims]
+
+    assert len(successful_claims) == worker_count
+    assert len(set(claimed_task_ids)) == worker_count
+    assert len(set(instance_ids)) == worker_count
+
+    for task in tasks:
+        task.refresh_from_db()
+
+        if task.id in claimed_task_ids:
+            assert task.attempt_count == 1
+            assert task.status == Task.Status.ACTIVE
+        else:
+            assert task.attempt_count == 0
+            assert task.status == Task.Status.PENDING
