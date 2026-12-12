@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.db.models import Q
@@ -75,3 +76,58 @@ class WorkerRiskAssessment(models.Model):
 
     def __str__(self):
         return f"Worker {self.worker_id}: {self.risk_level} risk ({self.risk_score})"
+
+
+class WorkerRiskReview(models.Model):
+    """An immutable coordinator decision about a risk assessment."""
+
+    class Decision(models.TextChoices):
+        CONFIRMED = "CONFIRMED", "Confirmed"
+        DISMISSED = "DISMISSED", "Dismissed"
+        MONITORING = "MONITORING", "Monitoring"
+
+    assessment = models.ForeignKey(
+        WorkerRiskAssessment,
+        on_delete=models.PROTECT,
+        related_name="reviews",
+    )
+
+    reviewer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="worker_risk_reviews",
+    )
+
+    decision = models.CharField(
+        max_length=20,
+        choices=Decision.choices,
+    )
+
+    notes = models.TextField(
+        blank=True,
+        default="",
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["assessment", "-created_at"]),
+            models.Index(fields=["reviewer", "-created_at"]),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(
+                    decision__in=[
+                        "CONFIRMED",
+                        "DISMISSED",
+                        "MONITORING",
+                    ]
+                ),
+                name="fraud_review_valid_decision",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Review of assessment {self.assessment_id}: {self.decision} by {self.reviewer_id}"
