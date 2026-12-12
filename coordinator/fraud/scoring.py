@@ -1,18 +1,15 @@
+import math
 
 """Explainable baseline worker risk scoring."""
 
-from fraud.policies import DEFAULT_FRAUD_POLICY, FraudScoringPolicy
+from fraud.policies import DEFAULT_FRAUD_POLICY
 
 
 def _validate_rate(name, value):
     if value is None:
         return None
 
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not 0 <= value <= 1
-    ):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
         raise ValueError(f"{name} must be a number between 0 and 1.")
 
     return float(value)
@@ -98,9 +95,7 @@ def calculate_worker_risk(features, policy=None):
             "minimum": policy.min_golden_samples,
             "confidence_samples": policy.golden_confidence_samples,
             "weight": policy.golden_failure_weight,
-            "failure_rate": (
-                1 - golden_accuracy if golden_accuracy is not None else None
-            ),
+            "failure_rate": (1 - golden_accuracy if golden_accuracy is not None else None),
             "description": "Golden-task results disagree with trusted references",
         },
         {
@@ -161,12 +156,11 @@ def calculate_worker_risk(features, policy=None):
             "this is a reliability signal, not a fraud-risk score component."
         )
 
-    risk_score = min(100, max(0, round(score)))
+    risk_score = min(100, max(0, math.floor(score + 0.5)))
     confidence = round(confidence_points / 100, 2)
 
     if not any(
-        signal["sample_size"] >= signal["minimum"]
-        and signal["failure_rate"] is not None
+        signal["sample_size"] >= signal["minimum"] and signal["failure_rate"] is not None
         for signal in signals
     ):
         reasons.insert(

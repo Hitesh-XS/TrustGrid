@@ -1,6 +1,4 @@
-
 import pytest
-
 from fraud.scoring import calculate_worker_risk
 
 
@@ -138,9 +136,8 @@ def test_lease_failures_do_not_increase_fraud_risk():
     ],
 )
 def test_risk_level_thresholds(score, expected_level):
-    from fraud.scoring import _risk_level
-
     from fraud.policies import DEFAULT_FRAUD_POLICY
+    from fraud.scoring import _risk_level
 
     assert _risk_level(score, DEFAULT_FRAUD_POLICY) == expected_level
 

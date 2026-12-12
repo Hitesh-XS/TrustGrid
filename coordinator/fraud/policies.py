@@ -1,4 +1,3 @@
-
 """Policies for explainable worker risk scoring."""
 
 from dataclasses import dataclass
