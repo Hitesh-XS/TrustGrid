@@ -1,4 +1,3 @@
-
 """Run reproducible PostgreSQL-backed TrustGrid benchmarks."""
 
 import argparse
@@ -62,8 +61,7 @@ def print_latency_results(title, timings, operations):
 def run_job_creation_benchmark(*, iterations, warmups, tasks_per_job, owner):
     """Measure transactional job and bulk task creation."""
     task_payloads = [
-        {"operation": "add", "values": [index, index + 1]}
-        for index in range(tasks_per_job)
+        {"operation": "add", "values": [index, index + 1]} for index in range(tasks_per_job)
     ]
 
     timings = []
@@ -95,8 +93,7 @@ def run_job_creation_benchmark(*, iterations, warmups, tasks_per_job, owner):
 
         print(
             f"Run {run_number + 1:>3}: "
-            f"{elapsed * 1000:>10.2f} ms"
-            + (" (warm-up)" if run_number < warmups else "")
+            f"{elapsed * 1000:>10.2f} ms" + (" (warm-up)" if run_number < warmups else "")
         )
 
     print_latency_results("Job creation results", timings, iterations)
@@ -108,10 +105,7 @@ def run_scheduler_benchmark(*, tasks_per_job, owner, worker):
         owner=owner,
         name="Scheduler Benchmark Job",
         metadata={"benchmark": True},
-        task_payloads=[
-            {"operation": "add", "values": [10, 20]}
-            for _ in range(tasks_per_job)
-        ],
+        task_payloads=[{"operation": "add", "values": [10, 20]} for _ in range(tasks_per_job)],
         replication_factor=1,
     )
 
@@ -129,9 +123,7 @@ def run_scheduler_benchmark(*, tasks_per_job, owner, worker):
         lease_elapsed = time.perf_counter() - lease_started
 
         if lease is None:
-            raise RuntimeError(
-                f"Could not lease benchmark task {task_number + 1}."
-            )
+            raise RuntimeError(f"Could not lease benchmark task {task_number + 1}.")
 
         instance, nonce = lease
 
@@ -156,8 +148,7 @@ def run_scheduler_benchmark(*, tasks_per_job, owner, worker):
 
         if submitted_instance.status != TaskInstance.Status.VALID:
             raise RuntimeError(
-                f"Unexpected submitted instance status: "
-                f"{submitted_instance.status}."
+                f"Unexpected submitted instance status: {submitted_instance.status}."
             )
 
         submission_timings.append(submission_elapsed)

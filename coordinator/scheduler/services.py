@@ -186,6 +186,7 @@ def lease_next_task(worker):
                 Job.Status.PENDING,
                 Job.Status.ACTIVE,
             ],
+            job__owner=worker.owner,
             job__owner__is_active=True,
         )
         .filter(

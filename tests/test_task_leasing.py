@@ -1,5 +1,8 @@
 import pytest
+from accounts.models import Owner
+from accounts.services import create_worker
 from jobs.models import Job, Task
+from rest_framework.test import APIClient
 from scheduler.models import TaskInstance
 
 
@@ -73,7 +76,6 @@ def test_expired_lease_can_be_reassigned(
     from datetime import timedelta
 
     from django.utils import timezone
-    from rest_framework.test import APIClient
 
     first = tg_worker_client.post("/api/worker/tasks/lease/")
     instance = TaskInstance.objects.get(pk=first.data["instance_id"])
@@ -108,7 +110,6 @@ def test_task_can_be_leased_by_multiple_distinct_workers(
     pending_job,
     tg_worker,
 ):
-    from accounts.services import create_worker
     from rest_framework.test import APIClient
 
     # This job requires two independent worker executions per task.
@@ -149,3 +150,33 @@ def test_task_can_be_leased_by_multiple_distinct_workers(
 
     assert instances.count() == 2
     assert instances.values("worker_id").distinct().count() == 2
+
+
+@pytest.mark.django_db
+def test_worker_cannot_lease_another_owners_task(tg_owner, tg_worker_client):
+    other_owner = Owner.objects.create(
+        name="Another Organization",
+        slug="another-organization",
+    )
+
+    other_job = Job.objects.create(
+        owner=other_owner,
+        name="Private Organization Job",
+        task_count=1,
+    )
+
+    other_task = Task.objects.create(
+        job=other_job,
+        sequence=0,
+        input_payload={"operation": "add", "values": [100, 200]},
+    )
+
+    response = tg_worker_client.post("/api/worker/tasks/lease/")
+
+    assert response.status_code == 204
+
+    other_task.refresh_from_db()
+    assert other_task.status == Task.Status.PENDING
+    assert other_task.attempt_count == 0
+
+    assert not TaskInstance.objects.filter(task=other_task).exists()
