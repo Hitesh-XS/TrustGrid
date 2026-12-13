@@ -210,6 +210,7 @@ def profile_result_submission(*, owner, worker):
         raise RuntimeError("Could not lease query profiling task.")
 
     instance, nonce = lease
+    connection.queries_log.clear()
 
     with CaptureQueriesContext(connection) as queries:
         submitted_instance, error_code = submit_task_result(
