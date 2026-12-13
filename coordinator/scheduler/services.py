@@ -6,6 +6,7 @@ from accounts.models import Worker
 from django.conf import settings
 from django.db import transaction
 from django.db.models import (
+    Case,
     Count,
     Exists,
     F,
@@ -14,6 +15,7 @@ from django.db.models import (
     Q,
     Subquery,
     Value,
+    When,
 )
 from django.db.models.functions import Coalesce
 from django.utils import timezone
@@ -70,38 +72,63 @@ def get_golden_assignment(instance):
     )
 
 
-def update_job_status_if_terminal(job_id, now):
-    """Complete or fail a job when all of its tasks are terminal."""
-    job = Job.objects.select_for_update().filter(pk=job_id).first()
 
-    if job is None:
-        return
+def transition_task_to_terminal(*, task, status, now):
+    """
+    Atomically move a task to COMPLETE or FAILED exactly once.
 
-    if job.status in (Job.Status.COMPLETE, Job.Status.FAILED):
-        return
+    Update the parent job's terminal counters and status in the
+    same transaction. The caller must already hold the task lock.
+    """
+    if status not in (Task.Status.COMPLETE, Task.Status.FAILED):
+        raise ValueError("Task terminal status must be COMPLETE or FAILED.")
 
-    remaining = (
-        Task.objects.filter(job_id=job_id)
-        .exclude(
-            status__in=[
-                Task.Status.COMPLETE,
-                Task.Status.FAILED,
-            ]
-        )
-        .exists()
+    updated = Task.objects.filter(
+        pk=task.pk,
+        status__in=[
+            Task.Status.PENDING,
+            Task.Status.ACTIVE,
+        ],
+    ).update(
+        status=status,
+        updated_at=now,
     )
 
-    if remaining:
-        return
+    if not updated:
+        return False
 
-    has_failed_tasks = Task.objects.filter(
-        job_id=job_id,
-        status=Task.Status.FAILED,
-    ).exists()
+    counter_updates = {
+        "terminal_task_count": F("terminal_task_count") + 1,
+        "updated_at": now,
+    }
 
-    job.status = Job.Status.FAILED if has_failed_tasks else Job.Status.COMPLETE
-    job.updated_at = now
-    job.save(update_fields=["status", "updated_at"])
+    if status == Task.Status.FAILED:
+        counter_updates["failed_task_count"] = F("failed_task_count") + 1
+
+    Job.objects.filter(pk=task.job_id).update(**counter_updates)
+
+    Job.objects.filter(
+        pk=task.job_id,
+        terminal_task_count=F("task_count"),
+        status__in=[
+            Job.Status.PENDING,
+            Job.Status.ACTIVE,
+        ],
+    ).update(
+        status=Case(
+            When(
+                failed_task_count__gt=0,
+                then=Value(Job.Status.FAILED),
+            ),
+            default=Value(Job.Status.COMPLETE),
+        ),
+        updated_at=now,
+    )
+
+    task.status = status
+    task.updated_at = now
+    return True
+
 
 
 def settle_task_after_attempt_loss(task, now):
@@ -143,9 +170,11 @@ def settle_task_after_attempt_loss(task, now):
                 evaluated_at=now,
             )
 
-        task.status = Task.Status.FAILED
-        task.save(update_fields=["status", "updated_at"])
-        update_job_status_if_terminal(task.job_id, now)
+        transition_task_to_terminal(
+            task=task,
+            status=Task.Status.FAILED,
+            now=now,
+        )
         return
 
     if has_submitted_results:
@@ -482,8 +511,11 @@ def submit_task_result(*, worker, instance_id, nonce, result):
             accepted=True,
             validation=validation,
         )
-        task.status = Task.Status.COMPLETE
-        task.save(update_fields=["status", "updated_at"])
+        transition_task_to_terminal(
+            task=task,
+            status=Task.Status.COMPLETE,
+            now=now,
+        )
 
     else:
         # Collect every submitted result for this task.
@@ -576,8 +608,11 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                         validation=validation,
                     )
 
-            task.status = Task.Status.COMPLETE
-            task.save(update_fields=["status", "updated_at"])
+            transition_task_to_terminal(
+                task=task,
+                status=Task.Status.COMPLETE,
+                now=now,
+            )
 
         elif len(submitted_instances) >= replication_factor:
             # The requested replicas disagree. Invalidate these results
@@ -607,9 +642,11 @@ def submit_task_result(*, worker, instance_id, nonce, result):
             )
 
             if attempts_exhausted:
-                task.status = Task.Status.FAILED
-                task.save(update_fields=["status", "updated_at"])
-                update_job_status_if_terminal(task.job_id, now)
+                transition_task_to_terminal(
+                    task=task,
+                    status=Task.Status.FAILED,
+                    now=now,
+                )
 
         else:
             # More replicas are needed before making a final decision.
@@ -628,10 +665,6 @@ def submit_task_result(*, worker, instance_id, nonce, result):
     # This requeues tasks with no remaining useful attempts and fails
     # tasks when their maximum attempt count has been exhausted.
     settle_task_after_attempt_loss(task, now)
-
-    # Update the job when task settlement did not already do so.
-    if task.status != Task.Status.FAILED:
-        update_job_status_if_terminal(task.job_id, now)
 
     return instance, None
 
