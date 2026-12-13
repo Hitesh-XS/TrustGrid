@@ -96,30 +96,32 @@ def transition_task_to_terminal(*, task, status, now):
     if not updated:
         return False
 
-    counter_updates = {
-        "terminal_task_count": F("terminal_task_count") + 1,
-        "updated_at": now,
-    }
+    failed_increment = 1 if status == Task.Status.FAILED else 0
 
     if status == Task.Status.FAILED:
-        counter_updates["failed_task_count"] = F("failed_task_count") + 1
-
-    Job.objects.filter(pk=task.job_id).update(**counter_updates)
-
-    Job.objects.filter(
-        pk=task.job_id,
-        terminal_task_count=F("task_count"),
-        status__in=[
-            Job.Status.PENDING,
-            Job.Status.ACTIVE,
-        ],
-    ).update(
-        status=Case(
+        final_job_status = Value(Job.Status.FAILED)
+    else:
+        final_job_status = Case(
             When(
                 failed_task_count__gt=0,
                 then=Value(Job.Status.FAILED),
             ),
             default=Value(Job.Status.COMPLETE),
+        )
+
+    Job.objects.filter(pk=task.job_id).update(
+        terminal_task_count=F("terminal_task_count") + 1,
+        failed_task_count=F("failed_task_count") + failed_increment,
+        status=Case(
+            When(
+                terminal_task_count=F("task_count") - 1,
+                status__in=[
+                    Job.Status.PENDING,
+                    Job.Status.ACTIVE,
+                ],
+                then=final_job_status,
+            ),
+            default=F("status"),
         ),
         updated_at=now,
     )
