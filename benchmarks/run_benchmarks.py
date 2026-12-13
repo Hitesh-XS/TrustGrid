@@ -212,7 +212,7 @@ def profile_task_lease(*, owner, worker):
     if lease is None:
         raise RuntimeError("Query profiling lease failed.")
 
-    instance, _nonce = lease
+    instance, nonce = lease
 
     durations = [float(query["time"]) for query in queries.captured_queries]
 
@@ -233,6 +233,18 @@ def profile_task_lease(*, owner, worker):
     for index, query in enumerate(slowest_queries, start=1):
         print(f"\n{index}. {float(query['time']) * 1000:.2f} ms")
         print(query["sql"][:1500])
+
+    submitted_instance, error_code = submit_task_result(
+        worker=worker,
+        instance_id=instance.id,
+        nonce=nonce,
+        result={"value": 30},
+    )
+
+    if error_code is not None:
+        raise RuntimeError(f"Could not complete profiling task: {error_code}")
+
+    print("\nProfiling task completed successfully.")
 
     if instance.status != TaskInstance.Status.LEASED:
         raise RuntimeError("Profiling task was not leased successfully.")
