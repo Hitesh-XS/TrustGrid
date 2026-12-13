@@ -215,6 +215,43 @@ def profile_task_lease(*, owner, worker):
 
     instance, nonce = lease
 
+    candidate_queries = [
+        query["sql"]
+        for query in queries.captured_queries
+        if query["sql"].lstrip().startswith("DECLARE")
+        and "jobs_task" in query["sql"]
+        and "validation_goldentask" in query["sql"]
+        and "scheduler_taskinstance" in query["sql"]
+    ]
+
+    if not candidate_queries:
+        raise RuntimeError("Candidate task SQL was not captured.")
+
+    candidate_sql = candidate_queries[0].split(" CURSOR FOR ", 1)[1]
+
+    with open(
+        "benchmark-candidate-query.sql",
+        "w",
+        encoding="utf-8",
+    ) as query_file:
+        query_file.write(candidate_sql)
+        query_file.write(";\n")
+
+    print("\nSaved complete candidate query to benchmark-candidate-query.sql.")
+
+    submitted_instance, error_code = submit_task_result(
+        worker=worker,
+        instance_id=instance.id,
+        nonce=nonce,
+        result={"value": 30},
+    )
+
+    if error_code is not None:
+        raise RuntimeError(f"Could not complete profiling task: {error_code}")
+
+    if submitted_instance.status != TaskInstance.Status.VALID:
+        raise RuntimeError("Profiling task was not validated.")
+
     durations = [float(query["time"]) for query in queries.captured_queries]
 
     print("\nTask leasing SQL profile")
@@ -233,22 +270,9 @@ def profile_task_lease(*, owner, worker):
 
     for index, query in enumerate(slowest_queries, start=1):
         print(f"\n{index}. {float(query['time']) * 1000:.2f} ms")
-        print(query["sql"][:1500])
-
-    submitted_instance, error_code = submit_task_result(
-        worker=worker,
-        instance_id=instance.id,
-        nonce=nonce,
-        result={"value": 30},
-    )
-
-    if error_code is not None:
-        raise RuntimeError(f"Could not complete profiling task: {error_code}")
+        print(query["sql"])
 
     print("\nProfiling task completed successfully.")
-
-    if instance.status != TaskInstance.Status.LEASED:
-        raise RuntimeError("Profiling task was not leased successfully.")
 
 
 def profile_result_submission(*, owner, worker):
@@ -304,9 +328,10 @@ def profile_result_submission(*, owner, worker):
         print(query["sql"][:1500])
 
 
-def monitor_database_activity(stop_event, metrics, interval=0.1):
-    """Sample PostgreSQL connections and capture actual lock blockers."""
+def monitor_database_activity(stop_event, metrics, interval=0.01):
+    """Sample PostgreSQL activity and aggregate observed lock blockers."""
     close_old_connections()
+    observed_waits = {}
 
     try:
         while not stop_event.is_set():
@@ -330,38 +355,72 @@ def monitor_database_activity(stop_event, metrics, interval=0.1):
 
                     total, active, lock_waiting = cursor.fetchone()
 
-                    cursor.execute("""
+                    cursor.execute(
+                        """
                         SELECT
                             waiting.pid,
                             waiting.wait_event,
                             waiting.query,
                             blocker.pid,
-                            blocker.query
+                            blocker.query,
+                            waiting.xact_start,
+                            waiting.query_start,
+                            blocker.xact_start,
+                            blocker.query_start,
+                            waiting_lock.locktype,
+                            CASE
+                                WHEN waiting_lock.relation IS NOT NULL
+                                THEN waiting_lock.relation::regclass::text
+                                ELSE NULL
+                            END,
+                            waiting_lock.mode,
+                            waiting_lock.granted,
+                            waiting_lock.transactionid,
+                            blocker_lock.mode,
+                            blocker_lock.granted,
+                            blocker_lock.transactionid
                         FROM pg_stat_activity AS waiting
                         CROSS JOIN LATERAL
                             unnest(pg_blocking_pids(waiting.pid))
                             AS blocked_by(pid)
                         LEFT JOIN pg_stat_activity AS blocker
                             ON blocker.pid = blocked_by.pid
+                        LEFT JOIN pg_locks AS waiting_lock
+                            ON waiting_lock.pid = waiting.pid
+                           AND waiting_lock.granted = FALSE
+                        LEFT JOIN pg_locks AS blocker_lock
+                            ON blocker_lock.pid = blocker.pid
+                           AND blocker_lock.granted = TRUE
+                           AND blocker_lock.locktype = waiting_lock.locktype
+                           AND blocker_lock.database
+                               IS NOT DISTINCT FROM waiting_lock.database
+                           AND blocker_lock.relation
+                               IS NOT DISTINCT FROM waiting_lock.relation
+                           AND blocker_lock.page
+                               IS NOT DISTINCT FROM waiting_lock.page
+                           AND blocker_lock.tuple
+                               IS NOT DISTINCT FROM waiting_lock.tuple
+                           AND blocker_lock.virtualxid
+                               IS NOT DISTINCT FROM waiting_lock.virtualxid
+                           AND blocker_lock.transactionid
+                               IS NOT DISTINCT FROM waiting_lock.transactionid
+                           AND blocker_lock.classid
+                               IS NOT DISTINCT FROM waiting_lock.classid
+                           AND blocker_lock.objid
+                               IS NOT DISTINCT FROM waiting_lock.objid
+                           AND blocker_lock.objsubid
+                               IS NOT DISTINCT FROM waiting_lock.objsubid
                         WHERE waiting.datname = current_database()
                           AND waiting.pid != pg_backend_pid()
                           AND waiting.wait_event_type = 'Lock'
-                        LIMIT 10
-                    """)
+                        """
+                    )
+
                     lock_details = cursor.fetchall()
 
+                now = time.monotonic()
+
                 with metrics["lock"]:
-                    if lock_details:
-                        existing = set(metrics["lock_details"])
-
-                        for detail in lock_details:
-                            if detail not in existing:
-                                if len(metrics["lock_details"]) >= 30:
-                                    break
-
-                                metrics["lock_details"].append(detail)
-                                existing.add(detail)
-
                     metrics["samples"] += 1
                     metrics["max_connections"] = max(
                         metrics["max_connections"],
@@ -375,10 +434,79 @@ def monitor_database_activity(stop_event, metrics, interval=0.1):
                         metrics["max_lock_waiting"],
                         lock_waiting,
                     )
+
+                    current_pids = set()
+
                     for detail in lock_details:
-                        if detail not in metrics["lock_wait_details"]:
-                            if len(metrics["lock_wait_details"]) < 20:
-                                metrics["lock_wait_details"].append(detail)
+                        (
+                            pid,
+                            wait_event,
+                            waiting_query,
+                            blocker_pid,
+                            blocker_query,
+                            waiting_xact_start,
+                            waiting_query_start,
+                            blocker_xact_start,
+                            blocker_query_start,
+                            lock_type,
+                            relation,
+                            waiting_mode,
+                            waiting_granted,
+                            waiting_transactionid,
+                            blocker_mode,
+                            blocker_granted,
+                            blocker_transactionid,
+                        ) = detail
+
+                        current_pids.add(pid)
+
+                        if pid not in observed_waits:
+                            observed_waits[pid] = {
+                                "started": now,
+                                "samples": 0,
+                            }
+
+                        observed_waits[pid]["samples"] += 1
+
+                        observed_duration = now - observed_waits[pid]["started"]
+
+                        metrics["lock_observations"] += 1
+
+                        key = (
+                            waiting_query[:300],
+                            blocker_query[:300] if blocker_query else "",
+                            lock_type,
+                            relation,
+                            waiting_mode,
+                            blocker_mode,
+                        )
+
+                        summary = metrics["blocker_summary"]
+
+                        if key not in summary:
+                            summary[key] = {
+                                "count": 0,
+                                "max_observed_wait_ms": 0.0,
+                            }
+
+                        summary[key]["count"] += 1
+                        summary[key]["max_observed_wait_ms"] = max(
+                            summary[key]["max_observed_wait_ms"],
+                            observed_duration * 1000,
+                        )
+
+                        metrics["max_observed_wait_ms"] = max(
+                            metrics["max_observed_wait_ms"],
+                            observed_duration * 1000,
+                        )
+
+                        if len(metrics["lock_details"]) < 30:
+                            if detail not in metrics["lock_details"]:
+                                metrics["lock_details"].append(detail)
+
+                    for pid in list(observed_waits):
+                        if pid not in current_pids:
+                            del observed_waits[pid]
 
             except Exception as exc:
                 with metrics["lock"]:
@@ -522,14 +650,16 @@ def run_concurrent_scheduler_benchmark(
         "max_connections": 0,
         "max_active": 0,
         "max_lock_waiting": 0,
+        "lock_observations": 0,
+        "max_observed_wait_ms": 0.0,
+        "blocker_summary": {},
         "errors": [],
-        "lock_wait_details": [],
         "lock_details": [],
     }
 
     monitor_thread = Thread(
         target=monitor_database_activity,
-        args=(monitor_stop, monitor_metrics, 0.02),
+        args=(monitor_stop, monitor_metrics, 0.01),
         daemon=True,
     )
     monitor_thread.start()
@@ -614,35 +744,77 @@ def run_concurrent_scheduler_benchmark(
         for error in monitor_metrics["errors"][:5]:
             print(error)
 
-    if monitor_metrics["lock_details"]:
-        print("\nObserved lock waits")
-        print("-------------------")
+    print("\nLock contention summary")
+    print("-----------------------")
+    print(f"Total lock-wait observations: {monitor_metrics['lock_observations']}")
+    print(f"Longest continuously observed wait: {monitor_metrics['max_observed_wait_ms']:.2f} ms")
 
-        for (
-            pid,
-            wait_event,
+    blockers = sorted(
+        monitor_metrics["blocker_summary"].items(),
+        key=lambda item: item[1]["count"],
+        reverse=True,
+    )
+
+    for index, (queries, stats) in enumerate(blockers[:15], start=1):
+        (
             waiting_query,
-            blocker_pid,
             blocker_query,
-        ) in monitor_metrics["lock_details"]:
+            lock_type,
+            relation,
+            waiting_mode,
+            blocker_mode,
+        ) = queries
+
+        print(f"\n{index}. Observations: {stats['count']}")
+        print(f"Longest observed wait: {stats['max_observed_wait_ms']:.2f} ms")
+        print(f"Waiting query: {waiting_query[:2000]}")
+        print(f"Blocking query: {(blocker_query or '')[:2000]}")
+        print(f"Lock type: {lock_type}")
+        print(f"Relation: {relation}")
+        print(f"Waiting mode: {waiting_mode}")
+        print(f"Blocking mode: {blocker_mode}")
+
+    if monitor_metrics["lock_details"]:
+        print("\nObserved lock-wait examples")
+        print("----------------------------")
+
+        for detail in monitor_metrics["lock_details"]:
+            (
+                pid,
+                wait_event,
+                waiting_query,
+                blocker_pid,
+                blocker_query,
+                waiting_xact_start,
+                waiting_query_start,
+                blocker_xact_start,
+                blocker_query_start,
+                lock_type,
+                relation,
+                waiting_mode,
+                waiting_granted,
+                waiting_transactionid,
+                blocker_mode,
+                blocker_granted,
+                blocker_transactionid,
+            ) = detail
+
             print(f"\nWaiting PID: {pid}")
             print(f"Wait event: {wait_event}")
-            print(f"Waiting query: {waiting_query[:300]}")
-            print(f"Blocking PID: {blocker_pid}")
-            print(f"Blocking query: {(blocker_query or '')[:300]}")
-
-    for (
-        pid,
-        wait_event,
-        waiting_query,
-        blocker_pid,
-        blocker_query,
-    ) in monitor_metrics["lock_wait_details"]:
-        print(f"\nWaiting PID: {pid}")
-        print(f"Wait event: {wait_event}")
-        print(f"Waiting query: {waiting_query[:300]}")
-        print(f"Blocking PID: {blocker_pid}")
-        print(f"Blocking query: {(blocker_query or '')[:300]}")
+            print(f"Waiting query: {waiting_query[:4000]}")
+            print(f"Waiting transaction started: {waiting_xact_start}")
+            print(f"Waiting query started: {waiting_query_start}")
+            print(f"Blocking transaction started: {blocker_xact_start}")
+            print(f"Blocking query started: {blocker_query_start}")
+            print(f"Blocking query: {(blocker_query or '')[:4000]}")
+            print(f"Lock type: {lock_type}")
+            print(f"Relation: {relation}")
+            print(f"Waiting mode: {waiting_mode}")
+            print(f"Waiting granted: {waiting_granted}")
+            print(f"Waiting transaction ID: {waiting_transactionid}")
+            print(f"Blocking mode: {blocker_mode}")
+            print(f"Blocking granted: {blocker_granted}")
+            print(f"Blocking transaction ID: {blocker_transactionid}")
 
 
 def cleanup_benchmark_owner(owner):
