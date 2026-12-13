@@ -273,66 +273,6 @@ def profile_task_lease(*, owner, worker):
         print(query["sql"])
 
     print("\nProfiling task completed successfully.")
-    measure_job_activation_updates(owner=owner, worker=worker)
-
-
-def measure_job_activation_updates(*, owner, worker):
-    """Measure redundant Job activation updates during repeated leases."""
-    task_count = 25
-
-    create_job(
-        owner=owner,
-        name="Job Activation Update Benchmark",
-        metadata={"benchmark": True, "activation_update_profile": True},
-        task_payloads=[
-            {"operation": "add", "values": [index, index + 1]} for index in range(task_count)
-        ],
-        replication_factor=1,
-    )
-
-    metrics = {
-        "executions": 0,
-        "rows_changed": 0,
-        "zero_rows": 0,
-    }
-
-    def capture_job_updates(execute, sql, params, many, context):
-        normalized_sql = sql.lstrip().lower()
-
-        is_job_update = normalized_sql.startswith('update "jobs_job"') or normalized_sql.startswith(
-            "update jobs_job"
-        )
-
-        result = execute(sql, params, many, context)
-
-        if is_job_update:
-            metrics["executions"] += 1
-            row_count = context["cursor"].rowcount
-
-            if row_count > 0:
-                metrics["rows_changed"] += row_count
-            elif row_count == 0:
-                metrics["zero_rows"] += 1
-
-        return result
-
-    successful_leases = 0
-
-    with connection.execute_wrapper(capture_job_updates):
-        for _ in range(task_count):
-            lease = lease_next_task(worker)
-
-            if lease is None:
-                break
-
-            successful_leases += 1
-
-    print("\nJob activation update experiment")
-    print("--------------------------------")
-    print(f"Successful leases:          {successful_leases}")
-    print(f"Job UPDATE executions:      {metrics['executions']}")
-    print(f"Rows changed:               {metrics['rows_changed']}")
-    print(f"Zero-row UPDATE executions: {metrics['zero_rows']}")
 
 
 def profile_result_submission(*, owner, worker):

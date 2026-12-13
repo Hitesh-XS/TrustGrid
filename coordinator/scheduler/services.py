@@ -388,13 +388,14 @@ def lease_next_task(worker):
     selected_task.status = Task.Status.ACTIVE
     selected_task.save(update_fields=["attempt_count", "status", "updated_at"])
 
-    Job.objects.filter(
-        pk=selected_task.job_id,
-        status=Job.Status.PENDING,
-    ).update(
-        status=Job.Status.ACTIVE,
-        updated_at=now,
-    )
+    if selected_task.job.status == Job.Status.PENDING:
+        Job.objects.filter(
+            pk=selected_task.job_id,
+            status=Job.Status.PENDING,
+        ).update(
+            status=Job.Status.ACTIVE,
+            updated_at=now,
+        )
 
     touch_worker_if_due(worker=worker, now=now)
 
