@@ -38,6 +38,22 @@ def hash_nonce(nonce):
     return hashlib.sha256(nonce.encode("utf-8")).hexdigest()
 
 
+def touch_worker_if_due(*, worker, now):
+    """
+    Update task-driven worker liveness at most once every 15 seconds.
+
+    Dedicated heartbeat requests remain unconditional.
+    """
+    cutoff = now - timedelta(seconds=15)
+
+    Worker.objects.filter(pk=worker.pk).filter(
+        Q(last_seen_at__isnull=True) | Q(last_seen_at__lt=cutoff),
+    ).update(
+        last_seen_at=now,
+        updated_at=now,
+    )
+
+
 def expire_golden_assignment(instance, now):
     """Mark a golden assignment expired when its lease is lost."""
     GoldenTaskAssignment.objects.filter(
@@ -380,8 +396,7 @@ def lease_next_task(worker):
         updated_at=now,
     )
 
-    worker.last_seen_at = now
-    worker.save(update_fields=["last_seen_at", "updated_at"])
+    touch_worker_if_due(worker=worker, now=now)
 
     return instance, nonce
 
@@ -475,8 +490,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
         if task.job.replication_factor == 1:
             settle_task_after_attempt_loss(task, now)
 
-            worker.last_seen_at = now
-            worker.save(update_fields=["last_seen_at", "updated_at"])
+            touch_worker_if_due(worker=worker, now=now)
 
             instance.refresh_from_db()
             return instance, None
