@@ -165,6 +165,14 @@ def run_scheduler_benchmark(*, tasks_per_job, owner, worker):
     if job.status != job.Status.COMPLETE:
         raise RuntimeError(f"Benchmark job ended with status {job.status}.")
 
+    if job.terminal_task_count != tasks_per_job:
+        raise RuntimeError(
+            f"Expected {tasks_per_job} terminal tasks, got {job.terminal_task_count}."
+        )
+
+    if job.failed_task_count != 0:
+        raise RuntimeError(f"Expected zero failed tasks, got {job.failed_task_count}.")
+
     print_latency_results(
         "Task leasing results",
         lease_timings,
@@ -463,6 +471,14 @@ def run_concurrent_scheduler_benchmark(*, tasks_per_job, owner, workers):
     if job.status != job.Status.COMPLETE:
         raise RuntimeError(f"Concurrent benchmark job ended with status {job.status}.")
 
+    if job.terminal_task_count != tasks_per_job:
+        raise RuntimeError(
+            f"Expected {tasks_per_job} terminal tasks, got {job.terminal_task_count}."
+        )
+
+    if job.failed_task_count != 0:
+        raise RuntimeError(f"Expected zero failed tasks, got {job.failed_task_count}.")
+
     valid_instances = TaskInstance.objects.filter(
         task__job=job,
         status=TaskInstance.Status.VALID,
@@ -519,14 +535,12 @@ def run_concurrent_scheduler_benchmark(*, tasks_per_job, owner, workers):
             waiting_query,
             blocker_pid,
             blocker_query,
-        ) in monitor_metrics["lock_wait_details"]:
+        ) in monitor_metrics["lock_details"]:
             print(f"\nWaiting PID: {pid}")
             print(f"Wait event: {wait_event}")
             print(f"Waiting query: {waiting_query[:300]}")
             print(f"Blocking PID: {blocker_pid}")
             print(f"Blocking query: {(blocker_query or '')[:300]}")
-    print("\nObserved lock waits")
-    print("-------------------")
 
     for pid, wait_event, waiting_query, blocker_pid, blocker_query in monitor_metrics[
         "lock_wait_details"

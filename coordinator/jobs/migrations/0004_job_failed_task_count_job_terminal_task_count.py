@@ -1,4 +1,3 @@
-
 from django.db import migrations, models
 from django.db.models import Count, Q
 
@@ -35,7 +34,6 @@ def backfill_job_task_counters(apps, schema_editor):
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
         ("jobs", "0003_task_attempt_count"),
     ]
