@@ -785,6 +785,10 @@ def run_concurrent_scheduler_benchmark(
                 waiting_query,
                 blocker_pid,
                 blocker_query,
+                waiting_xact_start,
+                waiting_query_start,
+                blocker_xact_start,
+                blocker_query_start,
                 lock_type,
                 relation,
                 waiting_mode,
@@ -798,7 +802,10 @@ def run_concurrent_scheduler_benchmark(
             print(f"\nWaiting PID: {pid}")
             print(f"Wait event: {wait_event}")
             print(f"Waiting query: {waiting_query[:4000]}")
-            print(f"Blocking PID: {blocker_pid}")
+            print(f"Waiting transaction started: {waiting_xact_start}")
+            print(f"Waiting query started: {waiting_query_start}")
+            print(f"Blocking transaction started: {blocker_xact_start}")
+            print(f"Blocking query started: {blocker_query_start}")
             print(f"Blocking query: {(blocker_query or '')[:4000]}")
             print(f"Lock type: {lock_type}")
             print(f"Relation: {relation}")
