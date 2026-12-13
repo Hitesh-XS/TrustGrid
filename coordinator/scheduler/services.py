@@ -72,7 +72,6 @@ def get_golden_assignment(instance):
     )
 
 
-
 def transition_task_to_terminal(*, task, status, now):
     """
     Atomically move a task to COMPLETE or FAILED exactly once.
@@ -128,7 +127,6 @@ def transition_task_to_terminal(*, task, status, now):
     task.status = status
     task.updated_at = now
     return True
-
 
 
 def settle_task_after_attempt_loss(task, now):
