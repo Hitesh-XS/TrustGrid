@@ -47,7 +47,7 @@ def touch_worker_if_due(*, worker, now):
     cutoff = now - timedelta(seconds=15)
 
     Worker.objects.filter(pk=worker.pk).filter(
-        Q(last_seen_at__isnull=True) | Q(last_seen_at__lt=cutoff),
+        Q(last_seen_at__isnull=True) | Q(last_seen_at__lte=cutoff),
     ).update(
         last_seen_at=now,
         updated_at=now,
