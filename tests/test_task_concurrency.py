@@ -3,10 +3,9 @@ from threading import Barrier, Event
 
 import pytest
 from accounts.services import create_worker
-from django.db import close_old_connections
-from jobs.models import Job, Task
 from django.db import close_old_connections, transaction
 from django.utils import timezone
+from jobs.models import Job, Task
 from scheduler.services import (
     lease_next_task,
     recover_offline_worker_tasks,
@@ -355,18 +354,16 @@ def test_concurrent_completion_of_final_tasks_completes_job(tg_owner, monkeypatc
     assert lease_one[0].task_id != lease_two[0].task_id
 
     completion_barrier = Barrier(2)
-    original_update = scheduler_services.update_job_status_if_terminal
+    original_transition = scheduler_services.transition_task_to_terminal
 
-    def synchronized_job_completion(job_id, now):
-        # Both task updates have happened, but neither submission
-        # transaction has committed yet.
-        completion_barrier.wait(timeout=15)
-        return original_update(job_id, now)
+    def synchronized_transition(*, task, status, now):
+        completion_barrier.wait(timeout=10)
+        return original_transition(task=task, status=status, now=now)
 
     monkeypatch.setattr(
         scheduler_services,
-        "update_job_status_if_terminal",
-        synchronized_job_completion,
+        "transition_task_to_terminal",
+        synchronized_transition,
     )
 
     def submit(worker_id, instance_id, nonce, result):
@@ -412,7 +409,6 @@ def test_concurrent_completion_of_final_tasks_completes_job(tg_owner, monkeypatc
 
     assert job.status == Job.Status.COMPLETE
     assert job.tasks.filter(status=Task.Status.COMPLETE).count() == 2
-
 
 
 @pytest.mark.django_db(transaction=True)
@@ -523,10 +519,7 @@ def test_concurrent_terminal_transitions_update_job_counters_once(tg_owner):
             close_old_connections()
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        futures = [
-            executor.submit(complete_task, task.pk)
-            for task in tasks
-        ]
+        futures = [executor.submit(complete_task, task.pk) for task in tasks]
         results = [future.result() for future in futures]
 
     job.refresh_from_db()
