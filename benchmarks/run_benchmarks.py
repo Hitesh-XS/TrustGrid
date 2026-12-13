@@ -328,6 +328,98 @@ def profile_result_submission(*, owner, worker):
         print(query["sql"][:1500])
 
 
+def profile_replicated_submission(*, owner, worker):
+    """Profile both submissions for a replication-factor-2 task."""
+    second_worker, _ = create_worker(
+        owner,
+        "Replicated Profile Worker",
+    )
+
+    job = create_job(
+        owner=owner,
+        name="Replicated Submission Profile Job",
+        metadata={"benchmark": True, "query_profile": True},
+        task_payloads=[{"operation": "add", "values": [10, 20]}],
+        replication_factor=2,
+    )
+
+    task = job.tasks.get()
+
+    first_lease = lease_next_task(worker)
+    second_lease = lease_next_task(second_worker)
+
+    if first_lease is None or second_lease is None:
+        raise RuntimeError("Could not lease both task replicas.")
+
+    first_instance, first_nonce = first_lease
+    second_instance, second_nonce = second_lease
+
+    if first_instance.task_id != task.id or second_instance.task_id != task.id:
+        raise RuntimeError("Workers did not lease the same task.")
+
+    def capture_submission(label, instance, nonce, submitting_worker):
+        connection.queries_log.clear()
+
+        with CaptureQueriesContext(connection) as queries:
+            submitted_instance, error_code = submit_task_result(
+                worker=submitting_worker,
+                instance_id=instance.pk,
+                nonce=nonce,
+                result={"value": 30},
+            )
+
+        if error_code is not None:
+            raise RuntimeError(f"{label} failed: {error_code}")
+
+        durations = [float(query["time"]) for query in queries.captured_queries]
+
+        print(f"\n{label}")
+        print("-" * len(label))
+        print(f"Result status:    {submitted_instance.status}")
+        print(f"Total SQL queries: {len(queries)}")
+        print(f"Total SQL time:    {sum(durations) * 1000:.2f} ms")
+
+        for index, query in enumerate(
+            sorted(
+                queries.captured_queries,
+                key=lambda item: float(item["time"]),
+                reverse=True,
+            )[:15],
+            start=1,
+        ):
+            print(f"\n{index}. {float(query['time']) * 1000:.2f} ms")
+            print(query["sql"][:1500])
+
+        return submitted_instance
+
+    first_result = capture_submission(
+        "Replicated submission 1 (quorum incomplete)",
+        first_instance,
+        first_nonce,
+        worker,
+    )
+
+    if first_result.status != TaskInstance.Status.SUBMITTED:
+        raise RuntimeError("First replica should remain SUBMITTED.")
+
+    second_result = capture_submission(
+        "Replicated submission 2 (quorum decision)",
+        second_instance,
+        second_nonce,
+        second_worker,
+    )
+
+    if second_result.status != TaskInstance.Status.VALID:
+        raise RuntimeError("Second replica did not reach VALID status.")
+
+    task.refresh_from_db()
+
+    if task.status != task.Status.COMPLETE:
+        raise RuntimeError("Replicated profiling task did not complete.")
+
+    print("\nReplicated submission profiling completed successfully.")
+
+
 def monitor_database_activity(stop_event, metrics, interval=0.01):
     """Sample PostgreSQL activity and aggregate observed lock blockers."""
     close_old_connections()
@@ -917,6 +1009,11 @@ def main():
         )
 
         profile_result_submission(
+            owner=scheduler_owner,
+            worker=worker,
+        )
+
+        profile_replicated_submission(
             owner=scheduler_owner,
             worker=worker,
         )
