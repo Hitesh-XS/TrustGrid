@@ -35,7 +35,7 @@ from scheduler.services import (  # noqa: E402
     lease_next_task,
     submit_task_result,
 )
-from validation.models import GoldenTaskAssignment  # noqa: E402
+from validation.models import GoldenTaskAssignment, TaskValidation  # noqa: E402
 
 
 def percentile(values, percentile_value):
@@ -409,6 +409,8 @@ def profile_replicated_submission(*, owner, worker):
         second_worker,
     )
 
+    second_result.refresh_from_db()
+
     if second_result.status != TaskInstance.Status.VALID:
         raise RuntimeError("Second replica did not reach VALID status.")
 
@@ -416,6 +418,21 @@ def profile_replicated_submission(*, owner, worker):
 
     if task.status != task.Status.COMPLETE:
         raise RuntimeError("Replicated profiling task did not complete.")
+
+    validation = TaskValidation.objects.get(task=task)
+
+    print("\nReplicated validation outcome")
+    print("-----------------------------")
+    print(f"Task status:          {task.status}")
+    print(f"Validation status:    {validation.status}")
+    print(f"Accepted result:      {validation.accepted_result}")
+    print(f"Platform class:       {validation.platform_class}")
+    print(f"Agreeing workers:     {validation.agreeing_worker_ids}")
+    print(f"Dissenting workers:   {validation.dissenting_worker_ids}")
+    has_golden_assignment = GoldenTaskAssignment.objects.filter(
+        task_instance__in=[first_instance, second_instance],
+    ).exists()
+    print(f"Golden reference:     {has_golden_assignment}")
 
     print("\nReplicated submission profiling completed successfully.")
 
@@ -527,7 +544,7 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
                         lock_waiting,
                     )
 
-                    current_pids = set()
+                    current_waits = set()
 
                     for detail in lock_details:
                         (
@@ -550,17 +567,24 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
                             blocker_transactionid,
                         ) = detail
 
-                        current_pids.add(pid)
+                        wait_key = (
+                            pid,
+                            blocker_pid,
+                            lock_type,
+                            relation,
+                            waiting_transactionid,
+                            blocker_transactionid,
+                        )
+                        current_waits.add(wait_key)
 
-                        if pid not in observed_waits:
-                            observed_waits[pid] = {
+                        if wait_key not in observed_waits:
+                            observed_waits[wait_key] = {
                                 "started": now,
                                 "samples": 0,
                             }
 
-                        observed_waits[pid]["samples"] += 1
-
-                        observed_duration = now - observed_waits[pid]["started"]
+                        observed_waits[wait_key]["samples"] += 1
+                        observed_duration = now - observed_waits[wait_key]["started"]
 
                         metrics["lock_observations"] += 1
 
@@ -596,9 +620,9 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
                             if detail not in metrics["lock_details"]:
                                 metrics["lock_details"].append(detail)
 
-                    for pid in list(observed_waits):
-                        if pid not in current_pids:
-                            del observed_waits[pid]
+                    for wait_key in list(observed_waits):
+                        if wait_key not in current_waits:
+                            del observed_waits[wait_key]
 
             except Exception as exc:
                 with metrics["lock"]:
