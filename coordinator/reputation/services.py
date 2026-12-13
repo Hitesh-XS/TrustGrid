@@ -9,7 +9,7 @@ REJECTED_PENALTY = 5
 
 
 @transaction.atomic
-def record_task_outcome(*, worker, task_instance, accepted):
+def record_task_outcome(*, worker, task_instance, accepted, validation=None):
     """
     Record one coordinator-validated execution outcome.
 
@@ -19,11 +19,7 @@ def record_task_outcome(*, worker, task_instance, accepted):
     if not isinstance(accepted, bool):
         raise ValueError("Accepted must be a boolean.")
 
-    instance = TaskInstance.objects.select_related("task").get(
-        pk=task_instance.pk,
-    )
-
-    if instance.worker_id != worker.pk:
+    if task_instance.worker_id != worker.pk:
         raise ValueError("Task execution does not belong to this worker.")
 
     reputation, _ = WorkerReputation.objects.get_or_create(
@@ -35,21 +31,25 @@ def record_task_outcome(*, worker, task_instance, accepted):
     )
 
     # An existing event makes retries idempotent.
-    if ReputationEvent.objects.filter(task_instance=instance).exists():
+    if ReputationEvent.objects.filter(task_instance=task_instance).exists():
         return reputation, False
 
-    validation = TaskValidation.objects.filter(
-        task_id=instance.task_id,
-        status=TaskValidation.Status.ACCEPTED,
-    ).first()
-
     if validation is None:
+        validation = TaskValidation.objects.filter(
+            task_id=task_instance.task_id,
+            status=TaskValidation.Status.ACCEPTED,
+        ).first()
+
+    if validation is None or validation.status != TaskValidation.Status.ACCEPTED:
         raise ValueError("Task does not have accepted validation.")
+
+    if validation.task_id != task_instance.task_id:
+        raise ValueError("Validation belongs to another task.")
 
     worker_id = str(worker.pk)
 
     if accepted:
-        if instance.status != TaskInstance.Status.VALID:
+        if task_instance.status != TaskInstance.Status.VALID:
             raise ValueError("Accepted outcome requires a valid execution.")
 
         if worker_id not in validation.agreeing_worker_ids:
@@ -59,7 +59,7 @@ def record_task_outcome(*, worker, task_instance, accepted):
         outcome = ReputationEvent.Outcome.ACCEPTED
 
     else:
-        if instance.status != TaskInstance.Status.INVALID:
+        if task_instance.status != TaskInstance.Status.INVALID:
             raise ValueError("Rejected outcome requires an invalid execution.")
 
         if worker_id not in validation.dissenting_worker_ids:
@@ -77,7 +77,7 @@ def record_task_outcome(*, worker, task_instance, accepted):
 
     ReputationEvent.objects.create(
         worker=worker,
-        task_instance=instance,
+        task_instance=task_instance,
         outcome=outcome,
         score_delta=score_delta,
     )
@@ -102,18 +102,14 @@ def record_golden_task_failure(*, worker, task_instance):
     Golden references independently establish correctness, so this
     does not require an accepted quorum validation.
     """
-    instance = TaskInstance.objects.select_related("worker", "task").get(
-        pk=task_instance.pk,
-    )
-
-    if instance.worker_id != worker.pk:
+    if task_instance.worker_id != worker.pk:
         raise ValueError("Task execution does not belong to this worker.")
 
-    if instance.status != TaskInstance.Status.INVALID:
+    if task_instance.status != TaskInstance.Status.INVALID:
         raise ValueError("Golden-task failure requires an invalid execution.")
 
     assignment_exists = GoldenTaskAssignment.objects.filter(
-        task_instance=instance,
+        task_instance=task_instance,
         worker=worker,
         status=GoldenTaskAssignment.Status.COMPLETED,
     ).exists()
@@ -130,7 +126,7 @@ def record_golden_task_failure(*, worker, task_instance):
     )
 
     # Keep reputation updates idempotent.
-    if ReputationEvent.objects.filter(task_instance=instance).exists():
+    if ReputationEvent.objects.filter(task_instance=task_instance).exists():
         return reputation, False
 
     reputation.score = max(0, reputation.score - REJECTED_PENALTY)
@@ -138,7 +134,7 @@ def record_golden_task_failure(*, worker, task_instance):
 
     ReputationEvent.objects.create(
         worker=worker,
-        task_instance=instance,
+        task_instance=task_instance,
         outcome=ReputationEvent.Outcome.REJECTED,
         score_delta=-REJECTED_PENALTY,
     )

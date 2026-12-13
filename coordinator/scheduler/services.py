@@ -72,6 +72,14 @@ def get_golden_assignment(instance):
 
 def update_job_status_if_terminal(job_id, now):
     """Complete or fail a job when all of its tasks are terminal."""
+    job = Job.objects.select_for_update().filter(pk=job_id).first()
+
+    if job is None:
+        return
+
+    if job.status in (Job.Status.COMPLETE, Job.Status.FAILED):
+        return
+
     remaining = (
         Task.objects.filter(job_id=job_id)
         .exclude(
@@ -91,10 +99,9 @@ def update_job_status_if_terminal(job_id, now):
         status=Task.Status.FAILED,
     ).exists()
 
-    Job.objects.filter(pk=job_id).update(
-        status=Job.Status.FAILED if has_failed_tasks else Job.Status.COMPLETE,
-        updated_at=now,
-    )
+    job.status = Job.Status.FAILED if has_failed_tasks else Job.Status.COMPLETE
+    job.updated_at = now
+    job.save(update_fields=["status", "updated_at"])
 
 
 def settle_task_after_attempt_loss(task, now):
@@ -263,8 +270,8 @@ def lease_next_task(worker):
     for task_id in candidate_task_ids.iterator(chunk_size=100):
         task = (
             Task.objects.select_for_update(
-                skip_locked=True,
                 of=("self",),
+                skip_locked=True,
             )
             .select_related("job")
             .filter(pk=task_id)
@@ -336,7 +343,10 @@ def lease_next_task(worker):
     selected_task.status = Task.Status.ACTIVE
     selected_task.save(update_fields=["attempt_count", "status", "updated_at"])
 
-    Job.objects.filter(pk=selected_task.job_id).update(
+    Job.objects.filter(
+        pk=selected_task.job_id,
+        status=Job.Status.PENDING,
+    ).update(
         status=Job.Status.ACTIVE,
         updated_at=now,
     )
@@ -355,7 +365,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
     Returns (instance, error_code).
     """
     instance = (
-        TaskInstance.objects.select_for_update()
+        TaskInstance.objects.select_for_update(of=("self",))
         .select_related("task", "task__job", "worker")
         .filter(pk=instance_id)
         .first()
@@ -394,7 +404,9 @@ def submit_task_result(*, worker, instance_id, nonce, result):
 
     # Lock the task so concurrent submissions for different replicas
     # cannot evaluate the same task simultaneously.
-    task = Task.objects.select_for_update().select_related("job").get(pk=instance.task_id)
+    task = (
+        Task.objects.select_for_update(of=("self",)).select_related("job").get(pk=instance.task_id)
+    )
 
     instance.status = TaskInstance.Status.SUBMITTED
     instance.result_payload = result
@@ -447,7 +459,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
         instance.status = TaskInstance.Status.VALID
         instance.save(update_fields=["status", "updated_at"])
 
-        TaskValidation.objects.update_or_create(
+        validation, _ = TaskValidation.objects.update_or_create(
             task=task,
             defaults={
                 "status": TaskValidation.Status.ACCEPTED,
@@ -459,11 +471,16 @@ def submit_task_result(*, worker, instance_id, nonce, result):
             },
         )
 
-        award_task_reward(task_instance=instance)
+        award_task_reward(
+            task_instance=instance,
+            validation=validation,
+        )
+
         record_task_outcome(
             worker=instance.worker,
             task_instance=instance,
             accepted=True,
+            validation=validation,
         )
         task.status = Task.Status.COMPLETE
         task.save(update_fields=["status", "updated_at"])
@@ -519,7 +536,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                 updated_at=now,
             )
 
-            TaskValidation.objects.update_or_create(
+            validation, _ = TaskValidation.objects.update_or_create(
                 task=task,
                 defaults={
                     "status": TaskValidation.Status.ACCEPTED,
@@ -539,12 +556,16 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                 worker_id = str(submitted_instance.worker_id)
 
                 if submitted_instance.status == TaskInstance.Status.VALID:
-                    award_task_reward(task_instance=submitted_instance)
+                    award_task_reward(
+                        task_instance=submitted_instance,
+                        validation=validation,
+                    )
 
                     record_task_outcome(
                         worker=submitted_instance.worker,
                         task_instance=submitted_instance,
                         accepted=True,
+                        validation=validation,
                     )
 
                 elif worker_id in dissenting_ids:
@@ -552,6 +573,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                         worker=submitted_instance.worker,
                         task_instance=submitted_instance,
                         accepted=False,
+                        validation=validation,
                     )
 
             task.status = Task.Status.COMPLETE
@@ -607,35 +629,9 @@ def submit_task_result(*, worker, instance_id, nonce, result):
     # tasks when their maximum attempt count has been exhausted.
     settle_task_after_attempt_loss(task, now)
 
-    # Update the job only when all its tasks have reached terminal states.
-    remaining = (
-        Task.objects.filter(
-            job_id=task.job_id,
-        )
-        .exclude(
-            status__in=[
-                Task.Status.COMPLETE,
-                Task.Status.FAILED,
-            ]
-        )
-        .exists()
-    )
-
-    if not remaining:
-        has_failed_tasks = Task.objects.filter(
-            job_id=task.job_id,
-            status=Task.Status.FAILED,
-        ).exists()
-
-        Job.objects.filter(pk=task.job_id).update(
-            status=(Job.Status.FAILED if has_failed_tasks else Job.Status.COMPLETE),
-            updated_at=now,
-        )
-
-    worker.last_seen_at = now
-    worker.save(update_fields=["last_seen_at", "updated_at"])
-
-    instance.refresh_from_db()
+    # Update the job when task settlement did not already do so.
+    if task.status != Task.Status.FAILED:
+        update_job_status_if_terminal(task.job_id, now)
 
     return instance, None
 
@@ -651,7 +647,7 @@ def recover_offline_worker_tasks(now=None):
     now = now or timezone.now()
 
     offline_instances = list(
-        TaskInstance.objects.select_for_update()
+        TaskInstance.objects.select_for_update(of=("self",))
         .filter(
             worker__status=Worker.Status.OFFLINE,
             status__in=[

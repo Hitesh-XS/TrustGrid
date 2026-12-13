@@ -5,7 +5,11 @@ import pytest
 from accounts.services import create_worker
 from django.db import close_old_connections
 from jobs.models import Job, Task
-from scheduler.services import lease_next_task, recover_offline_worker_tasks
+from scheduler.services import (
+    lease_next_task,
+    recover_offline_worker_tasks,
+    submit_task_result,
+)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -312,3 +316,96 @@ def test_ten_workers_concurrently_claim_distinct_tasks(tg_owner):
         else:
             assert task.attempt_count == 0
             assert task.status == Task.Status.PENDING
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_completion_of_final_tasks_completes_job(tg_owner, monkeypatch):
+    import scheduler.services as scheduler_services
+    from accounts.models import Worker
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Concurrent Final Task Completion Job",
+        task_count=2,
+        replication_factor=1,
+    )
+
+    Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"value": 10},
+    )
+    Task.objects.create(
+        job=job,
+        sequence=1,
+        input_payload={"value": 20},
+    )
+
+    worker_one, _ = create_worker(tg_owner, "Final Completion Worker One")
+    worker_two, _ = create_worker(tg_owner, "Final Completion Worker Two")
+
+    lease_one = lease_next_task(worker_one)
+    lease_two = lease_next_task(worker_two)
+
+    assert lease_one is not None
+    assert lease_two is not None
+    assert lease_one[0].task_id != lease_two[0].task_id
+
+    completion_barrier = Barrier(2)
+    original_update = scheduler_services.update_job_status_if_terminal
+
+    def synchronized_job_completion(job_id, now):
+        # Both task updates have happened, but neither submission
+        # transaction has committed yet.
+        completion_barrier.wait(timeout=15)
+        return original_update(job_id, now)
+
+    monkeypatch.setattr(
+        scheduler_services,
+        "update_job_status_if_terminal",
+        synchronized_job_completion,
+    )
+
+    def submit(worker_id, instance_id, nonce, result):
+        close_old_connections()
+
+        try:
+            worker = Worker.objects.get(pk=worker_id)
+
+            instance, error_code = submit_task_result(
+                worker=worker,
+                instance_id=instance_id,
+                nonce=nonce,
+                result=result,
+            )
+
+            return instance.status, error_code
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(
+                submit,
+                worker_one.pk,
+                lease_one[0].pk,
+                lease_one[1],
+                {"value": 10},
+            ),
+            executor.submit(
+                submit,
+                worker_two.pk,
+                lease_two[0].pk,
+                lease_two[1],
+                {"value": 20},
+            ),
+        ]
+
+        results = [future.result(timeout=30) for future in futures]
+
+    assert all(error_code is None for _, error_code in results)
+
+    job.refresh_from_db()
+
+    assert job.status == Job.Status.COMPLETE
+    assert job.tasks.filter(status=Task.Status.COMPLETE).count() == 2

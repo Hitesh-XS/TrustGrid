@@ -8,7 +8,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock, Thread
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 COORDINATOR_ROOT = PROJECT_ROOT / "coordinator"
@@ -24,7 +24,8 @@ django.setup()
 
 from accounts.models import Owner, Worker  # noqa: E402
 from accounts.services import create_worker  # noqa: E402
-from django.db import close_old_connections  # noqa: E402
+from django.db import close_old_connections, connection  # noqa: E402
+from django.test.utils import CaptureQueriesContext  # noqa: E402
 from jobs.services import create_job  # noqa: E402
 from ledger.models import CreditTransaction  # noqa: E402
 from reputation.models import ReputationEvent  # noqa: E402
@@ -185,9 +186,146 @@ def run_scheduler_benchmark(*, tasks_per_job, owner, worker):
     print(f"Tasks per second:   {tasks_per_job / total_time:.2f}")
 
 
+def profile_result_submission(*, owner, worker):
+    """Profile SQL queries for one successful result submission."""
+    create_job(
+        owner=owner,
+        name="Submission Query Profile Job",
+        metadata={"benchmark": True, "query_profile": True},
+        task_payloads=[{"operation": "add", "values": [10, 20]}],
+        replication_factor=1,
+    )
+
+    lease = lease_next_task(worker)
+
+    if lease is None:
+        raise RuntimeError("Could not lease query profiling task.")
+
+    instance, nonce = lease
+
+    with CaptureQueriesContext(connection) as queries:
+        submitted_instance, error_code = submit_task_result(
+            worker=worker,
+            instance_id=instance.pk,
+            nonce=nonce,
+            result={"value": 30},
+        )
+
+    if error_code is not None:
+        raise RuntimeError(f"Query profiling submission failed: {error_code}.")
+
+    if submitted_instance.status != TaskInstance.Status.VALID:
+        raise RuntimeError("Query profiling task was not validated.")
+
+    durations = [float(query["time"]) for query in queries.captured_queries]
+
+    print("\nResult submission SQL profile")
+    print("-----------------------------")
+    print(f"Total SQL queries: {len(queries)}")
+    print(f"Total SQL time:    {sum(durations) * 1000:.2f} ms")
+
+    slowest_queries = sorted(
+        queries.captured_queries,
+        key=lambda query: float(query["time"]),
+        reverse=True,
+    )[:35]
+
+    print("\nTop 35 slowest SQL queries")
+    print("--------------------------")
+
+    for index, query in enumerate(slowest_queries, start=1):
+        print(f"\n{index}. {float(query['time']) * 1000:.2f} ms")
+        print(query["sql"][:1500])
+
+
+def monitor_database_activity(stop_event, metrics, interval=0.1):
+    """Sample PostgreSQL connections and capture actual lock blockers."""
+    close_old_connections()
+
+    try:
+        while not stop_event.is_set():
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT
+                            COUNT(*),
+                            COUNT(*) FILTER (
+                                WHERE state = 'active'
+                            ),
+                            COUNT(*) FILTER (
+                                WHERE wait_event_type = 'Lock'
+                            )
+                        FROM pg_stat_activity
+                        WHERE datname = current_database()
+                          AND pid != pg_backend_pid()
+                        """
+                    )
+
+                    total, active, lock_waiting = cursor.fetchone()
+
+                    cursor.execute("""
+                        SELECT
+                            waiting.pid,
+                            waiting.wait_event,
+                            waiting.query,
+                            blocker.pid,
+                            blocker.query
+                        FROM pg_stat_activity AS waiting
+                        CROSS JOIN LATERAL
+                            unnest(pg_blocking_pids(waiting.pid))
+                            AS blocked_by(pid)
+                        LEFT JOIN pg_stat_activity AS blocker
+                            ON blocker.pid = blocked_by.pid
+                        WHERE waiting.datname = current_database()
+                          AND waiting.pid != pg_backend_pid()
+                          AND waiting.wait_event_type = 'Lock'
+                        LIMIT 10
+                    """)
+                    lock_details = cursor.fetchall()
+
+                with metrics["lock"]:
+                    if lock_details:
+                        existing = set(metrics["lock_details"])
+
+                        for detail in lock_details:
+                            if detail not in existing:
+                                if len(metrics["lock_details"]) >= 30:
+                                    break
+
+                                metrics["lock_details"].append(detail)
+                                existing.add(detail)
+
+                    metrics["samples"] += 1
+                    metrics["max_connections"] = max(
+                        metrics["max_connections"],
+                        total,
+                    )
+                    metrics["max_active"] = max(
+                        metrics["max_active"],
+                        active,
+                    )
+                    metrics["max_lock_waiting"] = max(
+                        metrics["max_lock_waiting"],
+                        lock_waiting,
+                    )
+                    for detail in lock_details:
+                        if detail not in metrics["lock_wait_details"]:
+                            if len(metrics["lock_wait_details"]) < 20:
+                                metrics["lock_wait_details"].append(detail)
+
+            except Exception as exc:
+                with metrics["lock"]:
+                    metrics["errors"].append(str(exc))
+
+            stop_event.wait(interval)
+
+    finally:
+        close_old_connections()
+
+
 def run_concurrent_scheduler_benchmark(*, tasks_per_job, owner, workers):
     """Measure scheduler throughput with concurrent workers."""
-
     worker_count = len(workers)
 
     if worker_count < 1:
@@ -196,7 +334,10 @@ def run_concurrent_scheduler_benchmark(*, tasks_per_job, owner, workers):
     job = create_job(
         owner=owner,
         name=f"Concurrent Scheduler Benchmark ({worker_count} workers)",
-        metadata={"benchmark": True, "concurrent_workers": worker_count},
+        metadata={
+            "benchmark": True,
+            "concurrent_workers": worker_count,
+        },
         task_payloads=[{"operation": "add", "values": [10, 20]} for _ in range(tasks_per_job)],
         replication_factor=1,
     )
@@ -281,12 +422,36 @@ def run_concurrent_scheduler_benchmark(*, tasks_per_job, owner, workers):
     print(f"Workers:            {worker_count}")
     print("Replication factor: 1")
 
+    monitor_stop = Event()
+    monitor_metrics = {
+        "lock": Lock(),
+        "samples": 0,
+        "max_connections": 0,
+        "max_active": 0,
+        "max_lock_waiting": 0,
+        "errors": [],
+        "lock_wait_details": [],
+        "lock_details": [],
+    }
+
+    monitor_thread = Thread(
+        target=monitor_database_activity,
+        args=(monitor_stop, monitor_metrics),
+        daemon=True,
+    )
+    monitor_thread.start()
+
     started = time.perf_counter()
 
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
-        futures = [executor.submit(execute_worker, worker.pk) for worker in workers]
+    try:
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [executor.submit(execute_worker, worker.pk) for worker in workers]
 
-        results = [future.result() for future in futures]
+            results = [future.result() for future in futures]
+
+    finally:
+        monitor_stop.set()
+        monitor_thread.join(timeout=5)
 
     elapsed = time.perf_counter() - started
 
@@ -329,6 +494,49 @@ def run_concurrent_scheduler_benchmark(*, tasks_per_job, owner, workers):
     print(f"Wall-clock time:    {elapsed:.3f} seconds")
     print(f"Tasks per second:   {completed / elapsed:.2f}")
 
+    print("\nPostgreSQL activity during benchmark")
+    print("------------------------------------")
+    print(f"Monitoring samples:        {monitor_metrics['samples']}")
+    print(f"Peak connections:          {monitor_metrics['max_connections']}")
+    print(f"Peak active sessions:      {monitor_metrics['max_active']}")
+    print(f"Peak lock-waiting sessions: {monitor_metrics['max_lock_waiting']}")
+    print(f"Monitoring errors:         {len(monitor_metrics['errors'])}")
+
+    if monitor_metrics["errors"]:
+        print("\nMonitoring errors")
+        print("-----------------")
+
+        for error in monitor_metrics["errors"][:5]:
+            print(error)
+
+    if monitor_metrics["lock_details"]:
+        print("\nObserved lock waits")
+        print("-------------------")
+
+        for (
+            pid,
+            wait_event,
+            waiting_query,
+            blocker_pid,
+            blocker_query,
+        ) in monitor_metrics["lock_wait_details"]:
+            print(f"\nWaiting PID: {pid}")
+            print(f"Wait event: {wait_event}")
+            print(f"Waiting query: {waiting_query[:300]}")
+            print(f"Blocking PID: {blocker_pid}")
+            print(f"Blocking query: {(blocker_query or '')[:300]}")
+    print("\nObserved lock waits")
+    print("-------------------")
+
+    for pid, wait_event, waiting_query, blocker_pid, blocker_query in monitor_metrics[
+        "lock_wait_details"
+    ]:
+        print(f"\nWaiting PID: {pid}")
+        print(f"Wait event: {wait_event}")
+        print(f"Waiting query: {waiting_query[:300]}")
+        print(f"Blocking PID: {blocker_pid}")
+        print(f"Blocking query: {(blocker_query or '')[:300]}")
+
 
 def cleanup_benchmark_owner(owner):
     """Delete benchmark data while respecting protected foreign keys."""
@@ -343,8 +551,11 @@ def cleanup_benchmark_owner(owner):
         )
 
         GoldenTaskAssignment.objects.filter(worker_id__in=worker_ids).delete()
+
         CreditTransaction.objects.filter(worker_id__in=worker_ids).delete()
+
         ReputationEvent.objects.filter(worker_id__in=worker_ids).delete()
+
         TaskInstance.objects.filter(id__in=instance_ids).delete()
 
         owner.workers.filter(id__in=worker_ids).delete()
@@ -370,8 +581,6 @@ def main():
 
     if args.tasks_per_job < 1:
         parser.error("--tasks-per-job must be at least 1.")
-
-    from django.db import connection
 
     print("TrustGrid benchmark environment")
     print("--------------------------------")
@@ -422,6 +631,12 @@ def main():
             owner=scheduler_owner,
             worker=worker,
         )
+
+        profile_result_submission(
+            owner=scheduler_owner,
+            worker=worker,
+        )
+
         for worker_count in (1, 5, 10, 20):
             run_concurrent_scheduler_benchmark(
                 tasks_per_job=args.tasks_per_job,
