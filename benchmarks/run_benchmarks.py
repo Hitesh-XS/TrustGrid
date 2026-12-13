@@ -363,6 +363,10 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
                             waiting.query,
                             blocker.pid,
                             blocker.query,
+                            waiting.xact_start,
+                            waiting.query_start,
+                            blocker.xact_start,
+                            blocker.query_start,
                             waiting_lock.locktype,
                             CASE
                                 WHEN waiting_lock.relation IS NOT NULL
@@ -440,6 +444,10 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
                             waiting_query,
                             blocker_pid,
                             blocker_query,
+                            waiting_xact_start,
+                            waiting_query_start,
+                            blocker_xact_start,
+                            blocker_query_start,
                             lock_type,
                             relation,
                             waiting_mode,
