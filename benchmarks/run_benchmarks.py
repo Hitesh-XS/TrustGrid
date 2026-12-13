@@ -194,6 +194,50 @@ def run_scheduler_benchmark(*, tasks_per_job, owner, worker):
     print(f"Tasks per second:   {tasks_per_job / total_time:.2f}")
 
 
+def profile_task_lease(*, owner, worker):
+    """Profile SQL queries for one successful task lease."""
+    create_job(
+        owner=owner,
+        name="Lease Query Profile Job",
+        metadata={"benchmark": True, "query_profile": True},
+        task_payloads=[{"operation": "add", "values": [10, 20]}],
+        replication_factor=1,
+    )
+
+    connection.queries_log.clear()
+
+    with CaptureQueriesContext(connection) as queries:
+        lease = lease_next_task(worker)
+
+    if lease is None:
+        raise RuntimeError("Query profiling lease failed.")
+
+    instance, _nonce = lease
+
+    durations = [float(query["time"]) for query in queries.captured_queries]
+
+    print("\nTask leasing SQL profile")
+    print("------------------------")
+    print(f"Total SQL queries: {len(queries)}")
+    print(f"Total SQL time:    {sum(durations) * 1000:.2f} ms")
+
+    slowest_queries = sorted(
+        queries.captured_queries,
+        key=lambda query: float(query["time"]),
+        reverse=True,
+    )[:35]
+
+    print("\nTop 35 slowest SQL queries")
+    print("--------------------------")
+
+    for index, query in enumerate(slowest_queries, start=1):
+        print(f"\n{index}. {float(query['time']) * 1000:.2f} ms")
+        print(query["sql"][:1500])
+
+    if instance.status != TaskInstance.Status.LEASED:
+        raise RuntimeError("Profiling task was not leased successfully.")
+
+
 def profile_result_submission(*, owner, worker):
     """Profile SQL queries for one successful result submission."""
     create_job(
@@ -643,6 +687,11 @@ def main():
 
         run_scheduler_benchmark(
             tasks_per_job=args.tasks_per_job,
+            owner=scheduler_owner,
+            worker=worker,
+        )
+
+        profile_task_lease(
             owner=scheduler_owner,
             worker=worker,
         )
