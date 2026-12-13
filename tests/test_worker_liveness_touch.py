@@ -1,9 +1,7 @@
-
 from datetime import timedelta
 
 import pytest
 from django.utils import timezone
-
 from scheduler.services import touch_worker_if_due
 
 
