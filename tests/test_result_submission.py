@@ -1,4 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
+from django.db import close_old_connections
 from jobs.models import Job, Task
 from ledger.models import CreditTransaction
 from ledger.services import get_worker_credit_balance
@@ -721,4 +725,191 @@ def test_rejected_submission_never_awards_credits_or_reputation(
     if WorkerReputation.objects.filter(worker=worker).exists():
         reputation = WorkerReputation.objects.get(worker=worker)
         assert reputation.accepted_tasks == 0
+        assert reputation.rejected_tasks == 0
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_duplicate_submissions_are_processed_once(
+    tg_worker,
+    tg_worker_client,
+    leased_task,
+):
+    worker, raw_key = tg_worker
+
+    barrier = Barrier(2)
+
+    url = f"/api/worker/tasks/{leased_task['instance_id']}/submit/"
+    payload = {
+        "nonce": leased_task["nonce"],
+        "result": {"value": 30},
+    }
+
+    def submit():
+        close_old_connections()
+
+        try:
+            from rest_framework.test import APIClient
+
+            client = APIClient()
+            client.credentials(
+                HTTP_AUTHORIZATION=f"Bearer {raw_key}",
+            )
+
+            barrier.wait(timeout=15)
+
+            response = client.post(
+                url,
+                payload,
+                format="json",
+            )
+
+            return response.status_code
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(submit),
+            executor.submit(submit),
+        ]
+        statuses = [future.result() for future in futures]
+
+    assert sorted(statuses) == [200, 409]
+
+    instance = TaskInstance.objects.get(
+        pk=leased_task["instance_id"],
+    )
+    task = Task.objects.get(pk=leased_task["task"].id)
+
+    assert instance.status == TaskInstance.Status.VALID
+    assert instance.result_payload == {"value": 30}
+    assert task.status == Task.Status.COMPLETE
+
+    assert (
+        CreditTransaction.objects.filter(
+            task_instance=instance,
+        ).count()
+        == 1
+    )
+
+    assert (
+        ReputationEvent.objects.filter(
+            task_instance=instance,
+        ).count()
+        == 1
+    )
+
+    assert get_worker_credit_balance(worker) == 10
+
+    reputation = WorkerReputation.objects.get(worker=worker)
+
+    assert reputation.score == 101
+    assert reputation.accepted_tasks == 1
+    assert reputation.rejected_tasks == 0
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_replicated_submissions_reach_quorum_once(
+    tg_owner,
+    tg_worker,
+    tg_worker_client,
+):
+    from accounts.services import create_worker
+    from rest_framework.test import APIClient
+
+    worker1, key1 = tg_worker
+    worker2, key2 = create_worker(tg_owner, "Concurrent Replica Worker")
+
+    client1 = APIClient()
+    client1.credentials(HTTP_AUTHORIZATION=f"Bearer {key1}")
+
+    client2 = APIClient()
+    client2.credentials(HTTP_AUTHORIZATION=f"Bearer {key2}")
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Concurrent Replicated Submission Job",
+        task_count=1,
+        replication_factor=2,
+    )
+
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"operation": "add", "values": [10, 20]},
+    )
+
+    lease1 = client1.post("/api/worker/tasks/lease/")
+    lease2 = client2.post("/api/worker/tasks/lease/")
+
+    assert lease1.status_code == 200
+    assert lease2.status_code == 200
+    assert lease1.data["task_id"] == task.id
+    assert lease2.data["task_id"] == task.id
+
+    barrier = Barrier(2)
+
+    def submit(client, lease):
+        close_old_connections()
+
+        try:
+            from rest_framework.test import APIClient
+
+            concurrent_client = APIClient()
+            concurrent_client.credentials(
+                HTTP_AUTHORIZATION=client._credentials.get(
+                    "HTTP_AUTHORIZATION",
+                    "",
+                ),
+            )
+
+            barrier.wait(timeout=15)
+
+            return concurrent_client.post(
+                f"/api/worker/tasks/{lease['instance_id']}/submit/",
+                {
+                    "nonce": lease["nonce"],
+                    "result": {"value": 30},
+                },
+                format="json",
+            ).status_code
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(submit, client1, lease1.data),
+            executor.submit(submit, client2, lease2.data),
+        ]
+        statuses = [future.result() for future in futures]
+
+    assert statuses == [200, 200]
+
+    task.refresh_from_db()
+    job.refresh_from_db()
+
+    assert task.status == Task.Status.COMPLETE
+    assert job.status == Job.Status.COMPLETE
+
+    instances = TaskInstance.objects.filter(task=task)
+
+    assert instances.count() == 2
+    assert instances.filter(status=TaskInstance.Status.VALID).count() == 2
+
+    assert CreditTransaction.objects.filter(task=task).count() == 2
+    assert (
+        ReputationEvent.objects.filter(
+            task_instance__task=task,
+        ).count()
+        == 2
+    )
+
+    assert get_worker_credit_balance(worker1) == 10
+    assert get_worker_credit_balance(worker2) == 10
+
+    for worker in (worker1, worker2):
+        reputation = WorkerReputation.objects.get(worker=worker)
+
+        assert reputation.score == 101
+        assert reputation.accepted_tasks == 1
         assert reputation.rejected_tasks == 0

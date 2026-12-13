@@ -5,7 +5,19 @@ from datetime import timedelta
 from accounts.models import Worker
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import (
+    Case,
+    Count,
+    Exists,
+    F,
+    IntegerField,
+    OuterRef,
+    Q,
+    Subquery,
+    Value,
+    When,
+)
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from jobs.models import Job, Task
 from ledger.services import award_task_reward
@@ -17,13 +29,29 @@ from validation.engine import (
     results_agree,
     validate_results,
 )
-from validation.models import GoldenTaskAssignment, TaskValidation
+from validation.models import GoldenTask, GoldenTaskAssignment, TaskValidation
 
 from .models import TaskInstance
 
 
 def hash_nonce(nonce):
     return hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+
+
+def touch_worker_if_due(*, worker, now):
+    """
+    Update task-driven worker liveness at most once every 15 seconds.
+
+    Dedicated heartbeat requests remain unconditional.
+    """
+    cutoff = now - timedelta(seconds=15)
+
+    Worker.objects.filter(pk=worker.pk).filter(
+        Q(last_seen_at__isnull=True) | Q(last_seen_at__lt=cutoff),
+    ).update(
+        last_seen_at=now,
+        updated_at=now,
+    )
 
 
 def expire_golden_assignment(instance, now):
@@ -60,31 +88,63 @@ def get_golden_assignment(instance):
     )
 
 
-def update_job_status_if_terminal(job_id, now):
-    """Complete or fail a job when all of its tasks are terminal."""
-    remaining = (
-        Task.objects.filter(job_id=job_id)
-        .exclude(
-            status__in=[
-                Task.Status.COMPLETE,
-                Task.Status.FAILED,
-            ]
-        )
-        .exists()
-    )
+def transition_task_to_terminal(*, task, status, now):
+    """
+    Atomically move a task to COMPLETE or FAILED exactly once.
 
-    if remaining:
-        return
+    Update the parent job's terminal counters and status in the
+    same transaction. The caller must already hold the task lock.
+    """
+    if status not in (Task.Status.COMPLETE, Task.Status.FAILED):
+        raise ValueError("Task terminal status must be COMPLETE or FAILED.")
 
-    has_failed_tasks = Task.objects.filter(
-        job_id=job_id,
-        status=Task.Status.FAILED,
-    ).exists()
-
-    Job.objects.filter(pk=job_id).update(
-        status=Job.Status.FAILED if has_failed_tasks else Job.Status.COMPLETE,
+    updated = Task.objects.filter(
+        pk=task.pk,
+        status__in=[
+            Task.Status.PENDING,
+            Task.Status.ACTIVE,
+        ],
+    ).update(
+        status=status,
         updated_at=now,
     )
+
+    if not updated:
+        return False
+
+    failed_increment = 1 if status == Task.Status.FAILED else 0
+
+    if status == Task.Status.FAILED:
+        final_job_status = Value(Job.Status.FAILED)
+    else:
+        final_job_status = Case(
+            When(
+                failed_task_count__gt=0,
+                then=Value(Job.Status.FAILED),
+            ),
+            default=Value(Job.Status.COMPLETE),
+        )
+
+    Job.objects.filter(pk=task.job_id).update(
+        terminal_task_count=F("terminal_task_count") + 1,
+        failed_task_count=F("failed_task_count") + failed_increment,
+        status=Case(
+            When(
+                terminal_task_count=F("task_count") - 1,
+                status__in=[
+                    Job.Status.PENDING,
+                    Job.Status.ACTIVE,
+                ],
+                then=final_job_status,
+            ),
+            default=F("status"),
+        ),
+        updated_at=now,
+    )
+
+    task.status = status
+    task.updated_at = now
+    return True
 
 
 def settle_task_after_attempt_loss(task, now):
@@ -126,9 +186,11 @@ def settle_task_after_attempt_loss(task, now):
                 evaluated_at=now,
             )
 
-        task.status = Task.Status.FAILED
-        task.save(update_fields=["status", "updated_at"])
-        update_job_status_if_terminal(task.job_id, now)
+        transition_task_to_terminal(
+            task=task,
+            status=Task.Status.FAILED,
+            now=now,
+        )
         return
 
     if has_submitted_results:
@@ -142,9 +204,18 @@ def settle_task_after_attempt_loss(task, now):
 def lease_next_task(worker):
     now = timezone.now()
 
-    # Expire leases that were not completed in time.
+    # Expire a bounded batch of overdue leases. skip_locked allows
+    # concurrent schedulers to process different expired instances.
+    expiry_batch_size = max(
+        1,
+        settings.TRUSTGRID_EXPIRY_BATCH_SIZE,
+    )
+
     expired_instances = list(
-        TaskInstance.objects.select_for_update()
+        TaskInstance.objects.select_for_update(
+            skip_locked=True,
+            of=("self",),
+        )
         .filter(
             status__in=[
                 TaskInstance.Status.LEASED,
@@ -152,6 +223,7 @@ def lease_next_task(worker):
             ],
             lease_expires_at__lte=now,
         )
+        .order_by("lease_expires_at", "id")[:expiry_batch_size]
         .select_related("task")
     )
 
@@ -176,8 +248,52 @@ def lease_next_task(worker):
     # counted only after the task row has been locked.
     selected_task = None
 
+    golden_reference_exists = GoldenTask.objects.filter(
+        task_id=OuterRef("pk"),
+    )
+
+    pending_assignment_exists = GoldenTaskAssignment.objects.filter(
+        golden_task__task_id=OuterRef("pk"),
+        worker=worker,
+        status=GoldenTaskAssignment.Status.PENDING,
+    )
+
+    worker_instance_exists = TaskInstance.objects.filter(
+        task_id=OuterRef("pk"),
+        worker=worker,
+    )
+
+    occupied_instance_counts = (
+        TaskInstance.objects.filter(
+            task_id=OuterRef("pk"),
+            status__in=[
+                TaskInstance.Status.LEASED,
+                TaskInstance.Status.RUNNING,
+                TaskInstance.Status.SUBMITTED,
+                TaskInstance.Status.VALID,
+            ],
+        )
+        .order_by()
+        .values("task_id")
+        .annotate(total=Count("id"))
+        .values("total")[:1]
+    )
+
     candidate_task_ids = (
-        Task.objects.filter(
+        Task.objects.annotate(
+            has_golden_reference=Exists(golden_reference_exists),
+            has_pending_golden_assignment=Exists(pending_assignment_exists),
+            has_worker_instance=Exists(worker_instance_exists),
+            occupied_slots=Coalesce(
+                Subquery(
+                    occupied_instance_counts,
+                    output_field=IntegerField(),
+                ),
+                Value(0),
+                output_field=IntegerField(),
+            ),
+        )
+        .filter(
             status__in=[
                 Task.Status.PENDING,
                 Task.Status.ACTIVE,
@@ -186,25 +302,21 @@ def lease_next_task(worker):
                 Job.Status.PENDING,
                 Job.Status.ACTIVE,
             ],
+            job__owner=worker.owner,
             job__owner__is_active=True,
+            occupied_slots__lt=F("job__replication_factor"),
+            has_worker_instance=False,
         )
-        .filter(
-            Q(golden_reference__isnull=True)
-            | Q(
-                golden_reference__assignments__worker=worker,
-                golden_reference__assignments__status=(GoldenTaskAssignment.Status.PENDING),
-            )
-        )
-        .distinct()
+        .filter(Q(has_golden_reference=False) | Q(has_pending_golden_assignment=True))
         .order_by("created_at", "id")
         .values_list("id", flat=True)
     )
 
-    for task_id in candidate_task_ids:
+    for task_id in candidate_task_ids.iterator(chunk_size=100):
         task = (
             Task.objects.select_for_update(
-                skip_locked=True,
                 of=("self",),
+                skip_locked=True,
             )
             .select_related("job")
             .filter(pk=task_id)
@@ -221,25 +333,30 @@ def lease_next_task(worker):
 
         replication_factor = task.job.replication_factor
 
-        occupied_slots = TaskInstance.objects.filter(
+        slot_counts = TaskInstance.objects.filter(
             task=task,
-            status__in=[
-                TaskInstance.Status.LEASED,
-                TaskInstance.Status.RUNNING,
-                TaskInstance.Status.SUBMITTED,
-                TaskInstance.Status.VALID,
-            ],
-        ).count()
+        ).aggregate(
+            occupied_slots=Count(
+                "id",
+                filter=Q(
+                    status__in=[
+                        TaskInstance.Status.LEASED,
+                        TaskInstance.Status.RUNNING,
+                        TaskInstance.Status.SUBMITTED,
+                        TaskInstance.Status.VALID,
+                    ],
+                ),
+            ),
+            worker_assignments=Count(
+                "id",
+                filter=Q(worker=worker),
+            ),
+        )
 
-        if occupied_slots >= replication_factor:
+        if slot_counts["occupied_slots"] >= replication_factor:
             continue
 
-        already_assigned = TaskInstance.objects.filter(
-            task=task,
-            worker=worker,
-        ).exists()
-
-        if already_assigned:
+        if slot_counts["worker_assignments"] > 0:
             continue
 
         selected_task = task
@@ -271,13 +388,15 @@ def lease_next_task(worker):
     selected_task.status = Task.Status.ACTIVE
     selected_task.save(update_fields=["attempt_count", "status", "updated_at"])
 
-    Job.objects.filter(pk=selected_task.job_id).update(
+    Job.objects.filter(
+        pk=selected_task.job_id,
+        status=Job.Status.PENDING,
+    ).update(
         status=Job.Status.ACTIVE,
         updated_at=now,
     )
 
-    worker.last_seen_at = now
-    worker.save(update_fields=["last_seen_at", "updated_at"])
+    touch_worker_if_due(worker=worker, now=now)
 
     return instance, nonce
 
@@ -290,7 +409,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
     Returns (instance, error_code).
     """
     instance = (
-        TaskInstance.objects.select_for_update()
+        TaskInstance.objects.select_for_update(of=("self",))
         .select_related("task", "task__job", "worker")
         .filter(pk=instance_id)
         .first()
@@ -329,7 +448,9 @@ def submit_task_result(*, worker, instance_id, nonce, result):
 
     # Lock the task so concurrent submissions for different replicas
     # cannot evaluate the same task simultaneously.
-    task = Task.objects.select_for_update().select_related("job").get(pk=instance.task_id)
+    task = (
+        Task.objects.select_for_update(of=("self",)).select_related("job").get(pk=instance.task_id)
+    )
 
     instance.status = TaskInstance.Status.SUBMITTED
     instance.result_payload = result
@@ -369,8 +490,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
         if task.job.replication_factor == 1:
             settle_task_after_attempt_loss(task, now)
 
-            worker.last_seen_at = now
-            worker.save(update_fields=["last_seen_at", "updated_at"])
+            touch_worker_if_due(worker=worker, now=now)
 
             instance.refresh_from_db()
             return instance, None
@@ -382,7 +502,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
         instance.status = TaskInstance.Status.VALID
         instance.save(update_fields=["status", "updated_at"])
 
-        TaskValidation.objects.update_or_create(
+        validation, _ = TaskValidation.objects.update_or_create(
             task=task,
             defaults={
                 "status": TaskValidation.Status.ACCEPTED,
@@ -394,14 +514,22 @@ def submit_task_result(*, worker, instance_id, nonce, result):
             },
         )
 
-        award_task_reward(task_instance=instance)
+        award_task_reward(
+            task_instance=instance,
+            validation=validation,
+        )
+
         record_task_outcome(
             worker=instance.worker,
             task_instance=instance,
             accepted=True,
+            validation=validation,
         )
-        task.status = Task.Status.COMPLETE
-        task.save(update_fields=["status", "updated_at"])
+        transition_task_to_terminal(
+            task=task,
+            status=Task.Status.COMPLETE,
+            now=now,
+        )
 
     else:
         # Collect every submitted result for this task.
@@ -454,7 +582,7 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                 updated_at=now,
             )
 
-            TaskValidation.objects.update_or_create(
+            validation, _ = TaskValidation.objects.update_or_create(
                 task=task,
                 defaults={
                     "status": TaskValidation.Status.ACCEPTED,
@@ -474,12 +602,16 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                 worker_id = str(submitted_instance.worker_id)
 
                 if submitted_instance.status == TaskInstance.Status.VALID:
-                    award_task_reward(task_instance=submitted_instance)
+                    award_task_reward(
+                        task_instance=submitted_instance,
+                        validation=validation,
+                    )
 
                     record_task_outcome(
                         worker=submitted_instance.worker,
                         task_instance=submitted_instance,
                         accepted=True,
+                        validation=validation,
                     )
 
                 elif worker_id in dissenting_ids:
@@ -487,10 +619,14 @@ def submit_task_result(*, worker, instance_id, nonce, result):
                         worker=submitted_instance.worker,
                         task_instance=submitted_instance,
                         accepted=False,
+                        validation=validation,
                     )
 
-            task.status = Task.Status.COMPLETE
-            task.save(update_fields=["status", "updated_at"])
+            transition_task_to_terminal(
+                task=task,
+                status=Task.Status.COMPLETE,
+                now=now,
+            )
 
         elif len(submitted_instances) >= replication_factor:
             # The requested replicas disagree. Invalidate these results
@@ -520,9 +656,11 @@ def submit_task_result(*, worker, instance_id, nonce, result):
             )
 
             if attempts_exhausted:
-                task.status = Task.Status.FAILED
-                task.save(update_fields=["status", "updated_at"])
-                update_job_status_if_terminal(task.job_id, now)
+                transition_task_to_terminal(
+                    task=task,
+                    status=Task.Status.FAILED,
+                    now=now,
+                )
 
         else:
             # More replicas are needed before making a final decision.
@@ -542,36 +680,6 @@ def submit_task_result(*, worker, instance_id, nonce, result):
     # tasks when their maximum attempt count has been exhausted.
     settle_task_after_attempt_loss(task, now)
 
-    # Update the job only when all its tasks have reached terminal states.
-    remaining = (
-        Task.objects.filter(
-            job_id=task.job_id,
-        )
-        .exclude(
-            status__in=[
-                Task.Status.COMPLETE,
-                Task.Status.FAILED,
-            ]
-        )
-        .exists()
-    )
-
-    if not remaining:
-        has_failed_tasks = Task.objects.filter(
-            job_id=task.job_id,
-            status=Task.Status.FAILED,
-        ).exists()
-
-        Job.objects.filter(pk=task.job_id).update(
-            status=(Job.Status.FAILED if has_failed_tasks else Job.Status.COMPLETE),
-            updated_at=now,
-        )
-
-    worker.last_seen_at = now
-    worker.save(update_fields=["last_seen_at", "updated_at"])
-
-    instance.refresh_from_db()
-
     return instance, None
 
 
@@ -586,7 +694,7 @@ def recover_offline_worker_tasks(now=None):
     now = now or timezone.now()
 
     offline_instances = list(
-        TaskInstance.objects.select_for_update()
+        TaskInstance.objects.select_for_update(of=("self",))
         .filter(
             worker__status=Worker.Status.OFFLINE,
             status__in=[

@@ -3,9 +3,15 @@ from threading import Barrier, Event
 
 import pytest
 from accounts.services import create_worker
-from django.db import close_old_connections
+from django.db import close_old_connections, transaction
+from django.utils import timezone
 from jobs.models import Job, Task
-from scheduler.services import lease_next_task, recover_offline_worker_tasks
+from scheduler.services import (
+    lease_next_task,
+    recover_offline_worker_tasks,
+    submit_task_result,
+    transition_task_to_terminal,
+)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -240,3 +246,285 @@ def test_worker_cannot_lease_task_while_recovery_is_settling(tg_owner, monkeypat
 
     task.refresh_from_db()
     assert task.attempt_count == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_ten_workers_concurrently_claim_distinct_tasks(tg_owner):
+    worker_count = 10
+    task_count = 20
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Concurrent Scheduler Load Job",
+        task_count=task_count,
+        replication_factor=1,
+    )
+
+    tasks = [
+        Task.objects.create(
+            job=job,
+            sequence=index,
+            input_payload={"value": index},
+        )
+        for index in range(task_count)
+    ]
+
+    workers = [
+        create_worker(tg_owner, f"Load Test Worker {index}")[0] for index in range(worker_count)
+    ]
+
+    barrier = Barrier(worker_count)
+
+    def claim(worker_id):
+        close_old_connections()
+
+        try:
+            from accounts.models import Worker
+
+            worker = Worker.objects.get(pk=worker_id)
+
+            barrier.wait(timeout=15)
+
+            leased = lease_next_task(worker)
+
+            if leased is None:
+                return None
+
+            instance, _ = leased
+            return instance.task_id, instance.id
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = [executor.submit(claim, worker.id) for worker in workers]
+        results = [future.result() for future in futures]
+
+    successful_claims = [result for result in results if result is not None]
+
+    claimed_task_ids = [task_id for task_id, _ in successful_claims]
+
+    instance_ids = [instance_id for _, instance_id in successful_claims]
+
+    assert len(successful_claims) == worker_count
+    assert len(set(claimed_task_ids)) == worker_count
+    assert len(set(instance_ids)) == worker_count
+
+    for task in tasks:
+        task.refresh_from_db()
+
+        if task.id in claimed_task_ids:
+            assert task.attempt_count == 1
+            assert task.status == Task.Status.ACTIVE
+        else:
+            assert task.attempt_count == 0
+            assert task.status == Task.Status.PENDING
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_completion_of_final_tasks_completes_job(tg_owner, monkeypatch):
+    import scheduler.services as scheduler_services
+    from accounts.models import Worker
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Concurrent Final Task Completion Job",
+        task_count=2,
+        replication_factor=1,
+    )
+
+    Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"value": 10},
+    )
+    Task.objects.create(
+        job=job,
+        sequence=1,
+        input_payload={"value": 20},
+    )
+
+    worker_one, _ = create_worker(tg_owner, "Final Completion Worker One")
+    worker_two, _ = create_worker(tg_owner, "Final Completion Worker Two")
+
+    lease_one = lease_next_task(worker_one)
+    lease_two = lease_next_task(worker_two)
+
+    assert lease_one is not None
+    assert lease_two is not None
+    assert lease_one[0].task_id != lease_two[0].task_id
+
+    completion_barrier = Barrier(2)
+    original_transition = scheduler_services.transition_task_to_terminal
+
+    def synchronized_transition(*, task, status, now):
+        completion_barrier.wait(timeout=10)
+        return original_transition(task=task, status=status, now=now)
+
+    monkeypatch.setattr(
+        scheduler_services,
+        "transition_task_to_terminal",
+        synchronized_transition,
+    )
+
+    def submit(worker_id, instance_id, nonce, result):
+        close_old_connections()
+
+        try:
+            worker = Worker.objects.get(pk=worker_id)
+
+            instance, error_code = submit_task_result(
+                worker=worker,
+                instance_id=instance_id,
+                nonce=nonce,
+                result=result,
+            )
+
+            return instance.status, error_code
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(
+                submit,
+                worker_one.pk,
+                lease_one[0].pk,
+                lease_one[1],
+                {"value": 10},
+            ),
+            executor.submit(
+                submit,
+                worker_two.pk,
+                lease_two[0].pk,
+                lease_two[1],
+                {"value": 20},
+            ),
+        ]
+
+        results = [future.result(timeout=30) for future in futures]
+
+    assert all(error_code is None for _, error_code in results)
+
+    job.refresh_from_db()
+
+    assert job.status == Job.Status.COMPLETE
+    assert job.tasks.filter(status=Task.Status.COMPLETE).count() == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_terminal_transition_updates_job_counters_once(tg_owner):
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Terminal Counter Idempotency Job",
+        task_count=2,
+    )
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"value": 1},
+    )
+
+    now = timezone.now()
+
+    with transaction.atomic():
+        locked_task = Task.objects.select_for_update().get(pk=task.pk)
+
+        first_transition = transition_task_to_terminal(
+            task=locked_task,
+            status=Task.Status.COMPLETE,
+            now=now,
+        )
+        second_transition = transition_task_to_terminal(
+            task=locked_task,
+            status=Task.Status.FAILED,
+            now=now,
+        )
+
+    job.refresh_from_db()
+    task.refresh_from_db()
+
+    assert first_transition is True
+    assert second_transition is False
+    assert task.status == Task.Status.COMPLETE
+    assert job.terminal_task_count == 1
+    assert job.failed_task_count == 0
+    assert job.status == Job.Status.PENDING
+
+
+@pytest.mark.django_db(transaction=True)
+def test_failed_terminal_transition_fails_job_and_updates_counters(tg_owner):
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Terminal Failure Counter Job",
+        task_count=1,
+    )
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"value": 1},
+    )
+
+    with transaction.atomic():
+        locked_task = Task.objects.select_for_update().get(pk=task.pk)
+
+        transitioned = transition_task_to_terminal(
+            task=locked_task,
+            status=Task.Status.FAILED,
+            now=timezone.now(),
+        )
+
+    job.refresh_from_db()
+    task.refresh_from_db()
+
+    assert transitioned is True
+    assert task.status == Task.Status.FAILED
+    assert job.terminal_task_count == 1
+    assert job.failed_task_count == 1
+    assert job.status == Job.Status.FAILED
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_terminal_transitions_update_job_counters_once(tg_owner):
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Concurrent Terminal Counter Job",
+        task_count=2,
+    )
+
+    tasks = [
+        Task.objects.create(
+            job=job,
+            sequence=index,
+            input_payload={"value": index},
+        )
+        for index in range(2)
+    ]
+
+    barrier = Barrier(2)
+
+    def complete_task(task_id):
+        close_old_connections()
+
+        try:
+            with transaction.atomic():
+                task = Task.objects.select_for_update().get(pk=task_id)
+                barrier.wait(timeout=10)
+
+                return transition_task_to_terminal(
+                    task=task,
+                    status=Task.Status.COMPLETE,
+                    now=timezone.now(),
+                )
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(complete_task, task.pk) for task in tasks]
+        results = [future.result() for future in futures]
+
+    job.refresh_from_db()
+
+    assert results == [True, True]
+    assert job.terminal_task_count == 2
+    assert job.failed_task_count == 0
+    assert job.status == Job.Status.COMPLETE
