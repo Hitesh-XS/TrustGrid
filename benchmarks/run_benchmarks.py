@@ -445,7 +445,7 @@ def run_concurrent_scheduler_benchmark(*, tasks_per_job, owner, workers):
 
     monitor_thread = Thread(
         target=monitor_database_activity,
-        args=(monitor_stop, monitor_metrics),
+        args=(monitor_stop, monitor_metrics, 0.02),
         daemon=True,
     )
     monitor_thread.start()
