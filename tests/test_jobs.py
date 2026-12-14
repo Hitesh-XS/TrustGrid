@@ -1,5 +1,8 @@
 import pytest
+from accounts.models import Owner
+from django.core.exceptions import ValidationError
 from jobs.models import Job, Task
+from jobs.services import create_job
 
 
 @pytest.mark.django_db
@@ -150,3 +153,128 @@ def test_job_creation_saves_custom_replication_factor(
     job = Job.objects.get(pk=response.data["id"])
 
     assert job.replication_factor == 3
+
+
+@pytest.mark.django_db
+def test_create_job_rejects_unsaved_owner():
+    owner = Owner(name="Unsaved Owner", slug="unsaved-owner")
+
+    with pytest.raises(ValidationError, match="saved owner"):
+        create_job(
+            owner=owner,
+            name="Test Job",
+            metadata={},
+            task_payloads=[{"number": 1}],
+        )
+
+    assert Job.objects.count() == 0
+    assert Task.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_create_job_rejects_inactive_owner(tg_owner):
+    tg_owner.is_active = False
+    tg_owner.save(update_fields=["is_active"])
+
+    with pytest.raises(ValidationError, match="inactive"):
+        create_job(
+            owner=tg_owner,
+            name="Test Job",
+            metadata={},
+            task_payloads=[{"number": 1}],
+        )
+
+    assert Job.objects.count() == 0
+    assert Task.objects.count() == 0
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "name",
+    ["", "   ", "x" * 151],
+)
+def test_create_job_rejects_invalid_name(tg_owner, name):
+    with pytest.raises(ValidationError):
+        create_job(
+            owner=tg_owner,
+            name=name,
+            metadata={},
+            task_payloads=[{"number": 1}],
+        )
+
+    assert Job.objects.count() == 0
+    assert Task.objects.count() == 0
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("metadata", [None, [], "invalid", 123])
+def test_create_job_rejects_non_object_metadata(tg_owner, metadata):
+    with pytest.raises(ValidationError, match="Metadata"):
+        create_job(
+            owner=tg_owner,
+            name="Test Job",
+            metadata=metadata,
+            task_payloads=[{"number": 1}],
+        )
+
+    assert Job.objects.count() == 0
+    assert Task.objects.count() == 0
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "task_payloads",
+    [
+        [],
+        [{"number": 1}, "invalid"],
+        "invalid",
+        None,
+    ],
+)
+def test_create_job_rejects_invalid_task_payloads(tg_owner, task_payloads):
+    with pytest.raises(ValidationError):
+        create_job(
+            owner=tg_owner,
+            name="Test Job",
+            metadata={},
+            task_payloads=task_payloads,
+        )
+
+    assert Job.objects.count() == 0
+    assert Task.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_create_job_rejects_more_than_1000_tasks(tg_owner):
+    with pytest.raises(ValidationError, match="1000"):
+        create_job(
+            owner=tg_owner,
+            name="Oversized Job",
+            metadata={},
+            task_payloads=[{"number": index} for index in range(1001)],
+        )
+
+    assert Job.objects.count() == 0
+    assert Task.objects.count() == 0
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "replication_factor",
+    [0, -1, 6, True, 1.5, "2"],
+)
+def test_create_job_rejects_invalid_replication_factor(
+    tg_owner,
+    replication_factor,
+):
+    with pytest.raises(ValidationError, match="Replication factor"):
+        create_job(
+            owner=tg_owner,
+            name="Invalid Replication Job",
+            metadata={},
+            task_payloads=[{"number": 1}],
+            replication_factor=replication_factor,
+        )
+
+    assert Job.objects.count() == 0
+    assert Task.objects.count() == 0

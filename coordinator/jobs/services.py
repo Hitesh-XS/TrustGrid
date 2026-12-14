@@ -1,8 +1,7 @@
+from accounts.models import Owner
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import transaction
-
-from accounts.models import Owner
 
 from .models import Job, Task
 
