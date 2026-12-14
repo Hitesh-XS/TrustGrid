@@ -120,4 +120,8 @@ Workers execute only pre-registered task implementations.
 
 ## Current status
 
-Phase 0 — Project skeleton.
+- Phases 0–6: Completed.
+- Phase 7: Final performance and observability acceptance.
+- Phase 8: Hardening, documentation, and demonstration.
+
+TrustGrid is under active development.
