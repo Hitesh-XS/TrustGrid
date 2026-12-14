@@ -38,6 +38,8 @@ def test_invalid_api_key_format():
     assert extract_key_prefix("invalid-key") is None
     assert extract_key_prefix("tg_wrong_prefix.secret") is None
     assert extract_key_prefix("tg_live_invalid.secret") is None
+    assert extract_key_prefix("tg_live_ghijklmnopqr.secret") is None
+    assert extract_key_prefix("tg_live_ABCDEF123456.secret") is None
 
 
 @pytest.mark.django_db

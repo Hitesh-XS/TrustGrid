@@ -31,3 +31,5 @@ Thumbs.db
 # Logs and local databases
 *.log
 *.sqlite3
+# Local database backups
+/backups/

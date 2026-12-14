@@ -2,30 +2,35 @@ name: CI
 
 on:
   push:
-
   pull_request:
 
 jobs:
   test:
-
     runs-on: ubuntu-latest
 
     services:
       postgres:
         image: postgres:16-alpine
-
         env:
           POSTGRES_DB: trustgrid
           POSTGRES_USER: trustgrid
           POSTGRES_PASSWORD: trustgrid_dev_password
-
         ports:
           - 5432:5432
-
         options: >-
           --health-cmd "pg_isready -U trustgrid -d trustgrid"
           --health-interval 5s
           --health-timeout 5s
+          --health-retries 10
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
           --health-retries 10
 
     env:
@@ -34,9 +39,9 @@ jobs:
       TRUSTGRID_DB_PASSWORD: trustgrid_dev_password
       TRUSTGRID_DB_HOST: 127.0.0.1
       TRUSTGRID_DB_PORT: 5432
+      TRUSTGRID_CACHE_URL: redis://127.0.0.1:6379/1
 
     steps:
-
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -57,5 +62,17 @@ jobs:
       - name: Ruff format check
         run: ruff format --check .
 
+      - name: Django system check
+        working-directory: coordinator
+        run: python manage.py check
+
+      - name: Check for missing migrations
+        working-directory: coordinator
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Apply database migrations
+        working-directory: coordinator
+        run: python manage.py migrate --noinput
+
       - name: Run tests
-        run: pytest
+        run: pytest -q

@@ -11,7 +11,7 @@ services:
       POSTGRES_PASSWORD: ${TRUSTGRID_DB_PASSWORD:?Set TRUSTGRID_DB_PASSWORD in .env}
 
     ports:
-      - "15432:5432"
+      - "127.0.0.1:15432:5432"
 
     volumes:
       - trustgrid_postgres_data:/var/lib/postgresql/data
@@ -32,7 +32,7 @@ services:
     restart: unless-stopped
 
     ports:
-      - "16379:6379"
+      - "127.0.0.1:16379:6379"
 
     volumes:
       - trustgrid_redis_data:/data
