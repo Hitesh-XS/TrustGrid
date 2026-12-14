@@ -2,6 +2,7 @@
 
 from datetime import timedelta
 
+from accounts.models import Worker
 from django.db import transaction
 from django.utils import timezone
 from reputation.models import ReputationEvent
@@ -15,6 +16,38 @@ from fraud.policies import IsolationForestPolicy
 from fraud.scoring import calculate_worker_risk
 
 
+def _validate_window(window_days, now):
+    if isinstance(window_days, bool) or not isinstance(window_days, int) or window_days < 1:
+        raise ValueError("window_days must be a positive integer.")
+
+    if now is not None and not timezone.is_aware(now):
+        raise ValueError("now must be timezone-aware.")
+
+
+def _get_persisted_worker(worker):
+    if worker is None or getattr(worker, "pk", None) is None:
+        raise ValueError("Worker must be saved before feature extraction.")
+
+    persisted_worker = Worker.objects.filter(pk=worker.pk).first()
+
+    if persisted_worker is None:
+        raise ValueError("Worker does not exist.")
+
+    return persisted_worker
+
+
+def _validate_cohort_workers(workers):
+    workers = list(workers)
+    persisted_workers = [_get_persisted_worker(worker) for worker in workers]
+
+    worker_ids = [worker.pk for worker in persisted_workers]
+
+    if len(worker_ids) != len(set(worker_ids)):
+        raise ValueError("Cohort cannot contain duplicate workers.")
+
+    return persisted_workers
+
+
 def extract_worker_features(*, worker, window_days=30, now=None):
     """
     Extract historical behavior features for one worker.
@@ -22,17 +55,10 @@ def extract_worker_features(*, worker, window_days=30, now=None):
     This function is read-only. It does not modify reputation,
     task status, credits, or worker status.
     """
-    if worker.pk is None:
-        raise ValueError("Worker must be saved before feature extraction.")
+    worker = _get_persisted_worker(worker)
+    _validate_window(window_days, now)
 
-    if isinstance(window_days, bool) or not isinstance(window_days, int) or window_days < 1:
-        raise ValueError("window_days must be a positive integer.")
-
-    now = now or timezone.now()
-
-    if not timezone.is_aware(now):
-        raise ValueError("now must be timezone-aware.")
-
+    now = timezone.now() if now is None else now
     cutoff = now - timedelta(days=window_days)
 
     instances = TaskInstance.objects.filter(
@@ -158,11 +184,17 @@ def assess_worker_cohort_anomalies(
     """
     Extract historical features and detect anomalies across a worker cohort.
 
-    This function is read-only. Anomaly detection is statistical evidence,
-    not proof of fraud. It does not modify worker status, reputation,
-    credits, tasks, or any other database records.
+    Anomaly detection is statistical evidence, not proof of fraud.
+    This function does not modify worker or accounting records.
     """
-    policy = policy or IsolationForestPolicy()
+    _validate_window(window_days, now)
+    workers = _validate_cohort_workers(workers)
+
+    if policy is None:
+        policy = IsolationForestPolicy()
+
+    if not isinstance(policy, IsolationForestPolicy):
+        raise ValueError("policy must be an IsolationForestPolicy.")
 
     reports = [
         extract_worker_features(
@@ -226,8 +258,19 @@ def persist_worker_cohort_assessments(
     Workers excluded from anomaly detection still receive baseline
     assessments. Their anomaly fields remain NULL.
     """
-    workers = list(workers)
-    policy = policy or IsolationForestPolicy()
+    _validate_window(window_days, now)
+    workers = _validate_cohort_workers(workers)
+
+    if policy is None:
+        policy = IsolationForestPolicy()
+
+    if not isinstance(policy, IsolationForestPolicy):
+        raise ValueError("policy must be an IsolationForestPolicy.")
+
+    if not isinstance(baseline_model_version, str) or not baseline_model_version.strip():
+        raise ValueError("baseline_model_version must be a non-empty string.")
+
+    baseline_model_version = baseline_model_version.strip()
 
     reports = [
         extract_worker_features(

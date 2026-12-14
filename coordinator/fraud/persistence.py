@@ -2,10 +2,10 @@
 
 import math
 
+from accounts.models import Worker
 from django.core.exceptions import ValidationError
 from django.db import transaction
 
-from accounts.models import Worker
 from fraud.models import WorkerRiskAssessment
 
 

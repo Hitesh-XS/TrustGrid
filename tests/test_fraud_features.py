@@ -319,3 +319,38 @@ def test_assess_worker_risk_does_not_modify_worker(fraud_worker):
     assert fraud_worker.status == original_status
     assert fraud_worker.last_seen_at == original_last_seen
     assert not hasattr(fraud_worker, "_fraud_assessment_written")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "status",
+    ["offline", "suspended", "revoked"],
+)
+def test_historical_features_support_inactive_workers(
+    fraud_worker,
+    status,
+):
+    fraud_worker.status = status
+    fraud_worker.save(update_fields=["status"])
+
+    result = extract_worker_features(worker=fraud_worker)
+
+    assert result["worker_id"] == fraud_worker.pk
+    assert result["sample_size"] == 0
+
+
+@pytest.mark.django_db
+def test_feature_extraction_rejects_deleted_worker(fraud_worker):
+    worker_id = fraud_worker.pk
+    type(fraud_worker).objects.filter(pk=worker_id).delete()
+
+    with pytest.raises(ValueError, match="Worker does not exist"):
+        extract_worker_features(worker=fraud_worker)
+
+
+@pytest.mark.django_db
+def test_feature_extraction_rejects_unsaved_worker(fraud_worker):
+    fraud_worker.pk = None
+
+    with pytest.raises(ValueError, match="saved"):
+        extract_worker_features(worker=fraud_worker)
