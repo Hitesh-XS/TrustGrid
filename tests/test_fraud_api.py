@@ -473,3 +473,48 @@ def test_review_api_does_not_modify_worker_or_reputation(
     assert reputation.rejected_tasks == original_rejected
 
     assert ReputationEvent.objects.filter(worker=worker).count() == original_events
+
+
+@pytest.mark.django_db
+def test_unauthenticated_user_cannot_create_risk_review(assessment):
+    client = APIClient()
+
+    response = client.post(
+        reverse(
+            "fraud-review-create",
+            args=[assessment.pk],
+        ),
+        {
+            "decision": "CONFIRMED",
+            "notes": "Unauthorized review.",
+        },
+        format="json",
+    )
+
+    assert response.status_code in (401, 403)
+    assert WorkerRiskReview.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_session_authenticated_admin_requires_csrf(admin_user, assessment):
+    client = APIClient(enforce_csrf_checks=True)
+
+    assert client.login(
+        username="fraud-admin",
+        password="test-password",
+    )
+
+    response = client.post(
+        reverse(
+            "fraud-review-create",
+            args=[assessment.pk],
+        ),
+        {
+            "decision": "CONFIRMED",
+            "notes": "CSRF protection test.",
+        },
+        format="json",
+    )
+
+    assert response.status_code == 403
+    assert WorkerRiskReview.objects.count() == 0
