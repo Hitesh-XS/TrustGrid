@@ -528,3 +528,100 @@ def test_concurrent_terminal_transitions_update_job_counters_once(tg_owner):
     assert job.terminal_task_count == 2
     assert job.failed_task_count == 0
     assert job.status == Job.Status.COMPLETE
+
+
+@pytest.mark.django_db(transaction=True)
+def test_heartbeat_waits_for_offline_task_recovery(tg_owner, monkeypatch):
+    import time
+
+    import scheduler.services as scheduler_services
+    from accounts.models import Worker
+    from rest_framework.test import APIClient
+    from scheduler.models import TaskInstance
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Heartbeat Recovery Race Job",
+        task_count=1,
+    )
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"value": 42},
+    )
+
+    worker, raw_key = create_worker(tg_owner, "Heartbeat Recovery Worker")
+    instance = lease_next_task(worker)[0]
+
+    Worker.objects.filter(pk=worker.pk).update(
+        status=Worker.Status.OFFLINE,
+    )
+
+    recovery_has_task_lock = Event()
+    allow_recovery_to_finish = Event()
+    heartbeat_started = Event()
+
+    original_settle = scheduler_services.settle_task_after_attempt_loss
+
+    def paused_settle(task_to_settle, now):
+        recovery_has_task_lock.set()
+
+        if not allow_recovery_to_finish.wait(timeout=10):
+            raise TimeoutError("Recovery was not released by the test.")
+
+        return original_settle(task_to_settle, now)
+
+    monkeypatch.setattr(
+        scheduler_services,
+        "settle_task_after_attempt_loss",
+        paused_settle,
+    )
+
+    def recover():
+        close_old_connections()
+        try:
+            return recover_offline_worker_tasks()
+        finally:
+            close_old_connections()
+
+    def send_heartbeat():
+        close_old_connections()
+        try:
+            client = APIClient()
+            client.credentials(
+                HTTP_AUTHORIZATION=f"Bearer {raw_key}",
+            )
+            heartbeat_started.set()
+            response = client.post("/api/worker/heartbeat/")
+            return response.status_code
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        recovery_future = executor.submit(recover)
+
+        try:
+            assert recovery_has_task_lock.wait(timeout=10), (
+                "Recovery did not reach task settlement."
+            )
+
+            heartbeat_future = executor.submit(send_heartbeat)
+
+            assert heartbeat_started.wait(timeout=10)
+
+            # The recovery transaction still holds the worker row lock.
+            time.sleep(0.2)
+            assert not heartbeat_future.done(), "Heartbeat unexpectedly completed during recovery."
+        finally:
+            allow_recovery_to_finish.set()
+
+        assert recovery_future.result() == 1
+        assert heartbeat_future.result(timeout=10) == 200
+
+    worker.refresh_from_db()
+    instance.refresh_from_db()
+    task.refresh_from_db()
+
+    assert worker.status == Worker.Status.ACTIVE
+    assert instance.status == TaskInstance.Status.EXPIRED
+    assert task.status == Task.Status.PENDING

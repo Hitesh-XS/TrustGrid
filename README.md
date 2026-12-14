@@ -1,5 +1,4 @@
-﻿
-# TrustGrid
+﻿# TrustGrid
 
 TrustGrid is an untrusted distributed-computing coordination platform.
 
@@ -245,11 +244,14 @@ See [docs/performance.md](docs/performance.md).
 
 | Document | Description |
 |---|---|
+| [Production deployment](docs/deployment.md) | Production Docker deployment, HTTPS configuration, worker deployment, and operations |
+| [End-to-end demonstration](docs/demo.md) | Running the replicated worker workflow and inspecting its results |
 | [Architecture](docs/architecture.md) | System components and execution flow |
 | [Invariants](docs/invariants.md) | Correctness and lifecycle requirements |
 | [Threat model](docs/threat-model.md) | Adversaries, defenses, and limitations |
 | [Performance](docs/performance.md) | Benchmark methodology and observations |
 | [Backup and recovery](docs/backup-recovery.md) | PostgreSQL backup, verification, and restore testing |
+| [Operations runbook](docs/operations.md) | Service operation, worker recovery, troubleshooting, and deployment requirements |
 
 ## Development roadmap
 
@@ -263,13 +265,21 @@ See [docs/performance.md](docs/performance.md).
 | 5 | Golden tasks, adversaries, and reputation | Completed |
 | 6 | ML-based fraud detection | Completed |
 | 7 | Scale benchmarks and observability | Completed |
-| 8 | Security hardening, documentation, and demonstration | In progress |
+| 8 | Security hardening, documentation, and demonstration | Completed |
 
 ## Current project status
 
-TrustGrid has an implemented Django coordinator, worker execution package, PostgreSQL-backed scheduler, validation and reputation systems, fraud detection, and benchmark tooling.
+TrustGrid has an implemented Django coordinator, worker execution package, PostgreSQL-backed scheduler, validation and reputation systems, fraud detection, benchmark tooling, security hardening, and operational documentation.
 
-The current test suite contains 490 passing tests.
+The current test suite contains **522 passing tests**.
+
+The project's quality checks have passed:
+
+- Django system checks.
+- Migration consistency checks.
+- Ruff linting.
+- Ruff formatting verification.
+- Full pytest suite.
 
 The following are future extensions rather than claimed completed features:
 
@@ -286,7 +296,7 @@ The following are future extensions rather than claimed completed features:
 - Platform-specific numerical behavior requires suitable comparison policies.
 - Registration limits reduce but do not eliminate Sybil attacks.
 - DRF throttling is best-effort abuse protection, not a strict atomic quota mechanism.
-- Production deployment still requires operational security, monitoring, backup, and recovery procedures.
+- Production deployment still requires deployment-specific operational security, monitoring, backup retention, and recovery procedures.
+- The production Compose configuration provides a single-host deployment baseline; monitoring, secure secret management, off-host backups, and tested recovery remain operator responsibilities.
 
 TrustGrid is an actively developed distributed-computing project.
-

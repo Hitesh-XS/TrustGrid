@@ -33,3 +33,4 @@ Thumbs.db
 *.sqlite3
 # Local database backups
 /backups/
+!.env.production.example
