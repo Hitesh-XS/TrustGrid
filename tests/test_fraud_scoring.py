@@ -212,3 +212,55 @@ def test_scoring_does_not_modify_input_features():
     calculate_worker_risk(features)
 
     assert features == original
+
+
+@pytest.mark.parametrize(
+    "invalid_rate",
+    [float("nan"), float("inf"), float("-inf")],
+)
+def test_non_finite_rates_are_rejected(invalid_rate):
+    with pytest.raises(ValueError, match="finite number"):
+        calculate_worker_risk(
+            {
+                "execution_count": 20,
+                "invalid_rate": invalid_rate,
+            }
+        )
+
+
+def test_non_finite_lease_failure_rate_is_rejected():
+    with pytest.raises(ValueError, match="lease_failure_rate"):
+        calculate_worker_risk(
+            {
+                "execution_count": 20,
+                "lease_failure_rate": float("nan"),
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "policy_changes",
+    [
+        {"golden_failure_weight": -1},
+        {"golden_failure_weight": 50},
+        {"min_execution_samples": 0},
+        {"execution_confidence_samples": True},
+        {"medium_risk_threshold": 101},
+        {"high_risk_threshold": 20, "medium_risk_threshold": 40},
+        {"critical_risk_threshold": 30, "high_risk_threshold": 40},
+    ],
+)
+def test_invalid_scoring_policy_is_rejected(policy_changes):
+    from dataclasses import replace
+
+    from fraud.policies import DEFAULT_FRAUD_POLICY
+
+    policy = replace(DEFAULT_FRAUD_POLICY, **policy_changes)
+
+    with pytest.raises(ValueError):
+        calculate_worker_risk({}, policy=policy)
+
+
+def test_scoring_rejects_wrong_policy_type():
+    with pytest.raises(ValueError, match="FraudScoringPolicy"):
+        calculate_worker_risk({}, policy={})

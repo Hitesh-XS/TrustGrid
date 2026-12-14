@@ -1,4 +1,3 @@
-
 """Explainable baseline worker risk scoring."""
 
 import math
@@ -79,11 +78,7 @@ def _validate_policy(policy):
     for name in threshold_fields:
         value = getattr(policy, name)
 
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int)
-            or not 0 <= value <= 100
-        ):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 100:
             raise ValueError(f"{name} must be an integer between 0 and 100.")
 
         thresholds.append(value)
@@ -167,9 +162,7 @@ def calculate_worker_risk(features, policy=None):
             "minimum": policy.min_golden_samples,
             "confidence_samples": policy.golden_confidence_samples,
             "weight": policy.golden_failure_weight,
-            "failure_rate": (
-                1 - golden_accuracy if golden_accuracy is not None else None
-            ),
+            "failure_rate": (1 - golden_accuracy if golden_accuracy is not None else None),
             "description": "Golden-task results disagree with trusted references",
         },
         {
@@ -234,8 +227,7 @@ def calculate_worker_risk(features, policy=None):
     confidence = round(confidence_points / 100, 2)
 
     if not any(
-        signal["sample_size"] >= signal["minimum"]
-        and signal["failure_rate"] is not None
+        signal["sample_size"] >= signal["minimum"] and signal["failure_rate"] is not None
         for signal in signals
     ):
         reasons.insert(
