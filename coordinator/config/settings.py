@@ -4,8 +4,13 @@ import os
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
+from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Load the project-root .env file without overriding explicitly supplied
+# environment variables (for example, from CI, Docker, or the deployment host).
+load_dotenv(BASE_DIR.parent / ".env", override=False)
 
 
 # --------------------------------------------------
@@ -211,7 +216,6 @@ else:
 # --------------------------------------------------
 # REST FRAMEWORK AND RATE LIMITING
 # --------------------------------------------------
-
 
 REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_CLASSES": [

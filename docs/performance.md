@@ -282,3 +282,68 @@ Potential future work:
 - Fairness and starvation measurements.
 
 Performance optimization should continue to be driven by reproducible measurements rather than assumptions.
+
+
+## 13. Archived benchmark reports
+
+Raw Phase 7 benchmark output is preserved in:
+
+`benchmarks/results/`
+
+The archive contains four reports:
+
+| Report | Workload | Purpose |
+|---|---:|---|
+| `phase7-golden-scale-verified.txt` | 2,000 tasks | Primary verified Phase 7 benchmark |
+| `phase7-final-smoke.txt` | 200 tasks | Historical smoke benchmark |
+| `phase7-golden-scale-smoke-v2.txt` | 200 tasks | Historical golden-scale smoke benchmark |
+| `phase7-golden-scale-smoke.txt` | 200 tasks | Earlier historical smoke benchmark |
+
+### 13.1 Primary verified report
+
+Use `phase7-golden-scale-verified.txt` as the primary reference when reviewing Phase 7 benchmark results.
+
+Its job-creation benchmark used three measured runs after warm-up:
+
+| Metric | Result |
+|---|---:|
+| Warm-up runs | 1 |
+| Measured runs | 3 |
+| Tasks per job | 2,000 |
+| Median job-creation time | 128.75 ms |
+| P95 job-creation time | 130.71 ms |
+| P99 job-creation time | 130.71 ms |
+| Approximate job-creation throughput | 8.70 jobs/sec |
+
+The report also records scheduler, leasing, golden-task selection, result-submission, and concurrent execution measurements at the 2,000-task workload.
+
+Consult the raw report for individual benchmark sections and their exact measurements.
+
+### 13.2 Historical smoke reports
+
+The other three reports are retained as historical evidence of earlier 200-task smoke runs.
+
+They are useful for tracing benchmark development and comparing recorded behavior, but should not be treated as statistically equivalent to the verified report.
+
+### 13.3 Interpretation and reproducibility
+
+Archived results describe the environment and workload at the time they were collected.
+
+When comparing future runs:
+
+- Keep the task count and benchmark parameters consistent.
+- Record the Python, Django, PostgreSQL, and hardware environment.
+- Compare equivalent benchmark sections.
+- Prefer repeated measured runs over single-run smoke results.
+- Do not interpret development measurements as production capacity guarantees.
+
+The benchmark runner remains the source for reproducing measurements. The archived text reports are historical records and are not regenerated automatically.
+
+### 13.4 Supporting profiling artifacts
+
+The results directory also preserves two supporting artifacts:
+
+- `candidate-query.sql`: A captured PostgreSQL candidate-task selection query from the development benchmark environment. It contains historical database identifiers and is intended for profiling reference, not direct execution against another environment.
+- `historical-lock-summary.txt`: A historical summary of scheduler throughput and observed PostgreSQL lock waits. Its original detailed source report is not included in the current archive.
+
+These files provide supplementary profiling context. They should not be treated as independently reproducible benchmark reports.
