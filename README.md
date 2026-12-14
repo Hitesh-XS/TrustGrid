@@ -1,127 +1,290 @@
+
 # TrustGrid
 
-TrustGrid is an untrusted distributed computing network.
+TrustGrid is an untrusted distributed-computing coordination platform.
 
-It allows independent workers to execute computational
-tasks and return their results to a central coordinator.
+It distributes computational tasks across independently operated workers, validates submitted results through replication and quorum, tracks worker reputation, and detects potentially dishonest or unreliable workers.
 
-The coordinator validates results instead of blindly
-trusting worker submissions.
+The coordinator does not blindly trust worker submissions.
 
 ## Project goals
 
 - Distribute computation across independent workers.
-- Detect dishonest or unreliable workers.
-- Verify task results using redundancy and quorum.
-- Maintain worker reputation.
-- Reduce verification overhead using adaptive replication.
-- Handle worker failures and network interruptions.
-- Measure performance and fraud detection.
+- Detect dishonest, unreliable, and faulty workers.
+- Verify results through replication and quorum.
+- Maintain worker reputation and credits.
+- Use golden tasks to evaluate worker reliability.
+- Detect suspicious worker behavior using statistical and ML-based fraud analysis.
+- Recover from worker failures, expired leases, and network interruptions.
+- Measure scheduler throughput and database contention.
 
 ## Technology stack
 
-- Python 3.12
-- Django 5.2 LTS
-- Django REST Framework
-- PostgreSQL 16
-- Docker
-- pytest
-- Ruff
-- asyncio
-- scikit-learn / LightGBM (later phases)
+| Component | Technology |
+|---|---|
+| Language | Python 3.12 |
+| Backend | Django 5.2 |
+| API | Django REST Framework |
+| Database | PostgreSQL 16 |
+| Shared cache | Redis 7 |
+| Worker HTTP client | HTTPX |
+| ML fraud detection | scikit-learn |
+| Testing | pytest, pytest-django |
+| Linting and formatting | Ruff |
+| Infrastructure | Docker Compose |
 
 ## Architecture
 
-TrustGrid contains three major components:
+TrustGrid consists of three conceptual layers.
 
-1. Coordinator:
-   Django backend responsible for scheduling,
-   task management, validation, and reputation.
+### 1. Coordinator
 
-2. Worker:
-   Python agent that registers, leases tasks,
-   executes computation, and submits results.
+The Django coordinator manages:
 
-3. Simulator:
-   asyncio-based virtual worker network used
-   to test honest and malicious worker behavior.
+- Owners and worker registration.
+- API-key authentication.
+- Job and task creation.
+- Task leasing and lease expiration.
+- Heartbeats and worker liveness.
+- Result submission and validation.
+- Replication and quorum decisions.
+- Golden-task assignment.
+- Worker reputation and credits.
+- Fraud assessment and administrative review.
+- API abuse protection.
 
-## Development environment
+### 2. Worker agent
+
+The Python worker package provides:
+
+- Coordinator API communication.
+- Worker configuration.
+- Task execution.
+- A pre-registered task implementation registry.
+- Built-in deterministic task implementations.
+- Task execution and result submission workflow.
+
+Workers execute registered task implementations rather than arbitrary job-supplied Python code.
+
+### 3. Infrastructure
+
+- PostgreSQL stores persistent coordinator state.
+- Redis provides shared caching for production rate limiting.
+- Docker Compose runs the local database and Redis services.
+- pytest exercises service behavior, API behavior, and concurrency.
+
+## Coordinator applications
+
+| Application | Responsibility |
+|---|---|
+| `accounts` | Owners, workers, API keys, authentication, registration |
+| `jobs` | Job creation and task management |
+| `scheduler` | Task leasing, heartbeats, result submission, recovery |
+| `validation` | Result comparison, quorum, golden tasks |
+| `reputation` | Worker trust and reputation events |
+| `ledger` | Credit transactions |
+| `fraud` | Risk scoring, anomaly detection, fraud assessments and reviews |
+| `telemetry` | Telemetry-related functionality |
+| `dashboard` | Dashboard application package |
+
+## Security model
+
+TrustGrid assumes workers are untrusted.
+
+Important protections include:
+
+- Hashed worker API keys.
+- Bearer-token worker authentication.
+- Worker ownership and status checks.
+- Task-instance ownership verification.
+- Nonce-based replay protection.
+- Lease expiration and recovery.
+- Atomic task leasing.
+- Database constraints and transactional service operations.
+- Administrative authorization for sensitive endpoints.
+- Fraud-review audit history.
+- Scoped API rate limiting.
+- Redis-backed shared cache configuration in production.
+- Production settings validation.
+
+Workers must execute only pre-registered task implementations.
+
+Never execute arbitrary code supplied by a job submitter on a worker machine.
+
+## Local development
+
+### Requirements
 
 Install:
 
 - Python 3.12
-- Git
 - Docker Desktop
-- PyCharm
+- Git
+- PowerShell (Windows instructions below)
 
-Create virtual environment:
+### 1. Create and activate the virtual environment
 
-    py -3.12 -m venv .venv
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+```
 
-Activate:
+### 2. Install dependencies
 
-    .\.venv\Scripts\Activate.ps1
+```powershell
+pip install -r requirements.txt -r requirements-dev.txt
+```
 
-Install dependencies:
+### 3. Configure environment variables
 
-    pip install -r requirements.txt -r requirements-dev.txt
+Create a local `.env` file based on `.env.example`.
 
-Start PostgreSQL:
+Set a strong local database password:
 
-    docker compose up -d db
+```dotenv
+TRUSTGRID_DB_PASSWORD=your-local-database-password
+TRUSTGRID_CACHE_URL=redis://127.0.0.1:16379/1
+```
 
-Run Django checks:
+Do not commit `.env` or production secrets.
 
-    python coordinator/manage.py check
+### 4. Start infrastructure
 
-Run migrations:
+```powershell
+docker compose up -d db redis
+```
 
-    python coordinator/manage.py migrate
+Check PostgreSQL:
 
-Run tests:
+```powershell
+docker exec trustgrid-postgres pg_isready -U trustgrid -d trustgrid
+```
 
-    pytest
+Check Redis:
 
-Run lint:
+```powershell
+docker exec trustgrid-redis redis-cli ping
+```
 
-    ruff check .
+Redis should return:
 
-Check formatting:
+```text
+PONG
+```
 
-    ruff format --check .
+### 5. Apply database migrations
 
-## Development phases
+```powershell
+python .\coordinator\manage.py migrate
+```
 
-Phase 0: Environment and project skeleton
+### 6. Run Django checks
 
-Phase 1: Coordinator core and single-replica execution
+```powershell
+python .\coordinator\manage.py check
+```
 
-Phase 2: Worker agent and deterministic task execution
+### 7. Create an administrative account
 
-Phase 3: Redundancy, validation, and credits
+```powershell
+python .\coordinator\manage.py createsuperuser
+```
 
-Phase 4: Reliability and worker churn
+### 8. Run tests
 
-Phase 5: Adversaries, golden tasks, and reputation
+```powershell
+pytest -q
+```
 
-Phase 6: ML-based fraud detection
+### 9. Run code quality checks
 
-Phase 7: Scale benchmarks and observability
+```powershell
+ruff check .
+ruff format --check .
+```
 
-Phase 8: Hardening, documentation, and demonstration
+## API overview
 
-## Important security principle
+The coordinator exposes endpoints for:
 
-Never execute arbitrary code supplied by a job submitter
-on worker machines.
+| Endpoint | Purpose |
+|---|---|
+| `/api/workers/register/` | Worker registration |
+| `/api/admin/workers/` | Administrative worker registration |
+| `/api/jobs/` | Job creation |
+| `/api/worker/heartbeat/` | Worker heartbeat |
+| `/api/worker/tasks/lease/` | Lease the next available task |
+| `/api/worker/tasks/<instance_id>/submit/` | Submit a task result |
+| `/api/admin/fraud/assessments/` | List fraud assessments |
+| `/api/admin/fraud/assessments/<id>/` | Retrieve an assessment |
+| `/api/admin/fraud/assessments/<id>/reviews/` | Create an administrative fraud review |
 
-Workers execute only pre-registered task implementations.
+Administrative endpoints require appropriate administrative authentication. Worker endpoints use worker authentication.
 
-## Current status
+## Performance benchmarks
 
-- Phases 0–6: Completed.
-- Phase 7: Final performance and observability acceptance.
-- Phase 8: Hardening, documentation, and demonstration.
+TrustGrid includes a PostgreSQL-backed benchmark runner.
 
-TrustGrid is under active development.
+Run:
+
+```powershell
+python .\benchmarks\run_benchmarks.py
+```
+
+Options:
+
+```powershell
+python .\benchmarks\run_benchmarks.py --iterations 10 --warmups 2 --tasks-per-job 100
+```
+
+The benchmark runner measures job creation, task execution, concurrent scheduling, golden-task selection, result submission, and PostgreSQL lock contention.
+
+See [docs/performance.md](docs/performance.md).
+
+## Documentation
+
+| Document | Description |
+|---|---|
+| [Architecture](docs/architecture.md) | System components and execution flow |
+| [Invariants](docs/invariants.md) | Correctness and lifecycle requirements |
+| [Threat model](docs/threat-model.md) | Adversaries, defenses, and limitations |
+| [Performance](docs/performance.md) | Benchmark methodology and observations |
+
+## Development roadmap
+
+| Phase | Scope | Status |
+|---|---|---|
+| 0 | Environment and project foundation | Completed |
+| 1 | Coordinator core and task management | Completed |
+| 2 | Worker agent and deterministic execution | Completed |
+| 3 | Replication, validation, and credits | Completed |
+| 4 | Reliability and worker recovery | Completed |
+| 5 | Golden tasks, adversaries, and reputation | Completed |
+| 6 | ML-based fraud detection | Completed |
+| 7 | Scale benchmarks and observability | Completed |
+| 8 | Security hardening, documentation, and demonstration | In progress |
+
+## Current project status
+
+TrustGrid has an implemented Django coordinator, worker execution package, PostgreSQL-backed scheduler, validation and reputation systems, fraud detection, and benchmark tooling.
+
+The current test suite contains 490 passing tests.
+
+The following are future extensions rather than claimed completed features:
+
+- A standalone distributed worker deployment and packaging workflow.
+- A dedicated adversarial network simulator.
+- A production dashboard experience.
+- Prometheus and Grafana integration.
+- Distributed artifact storage.
+- Multi-region coordinator deployment.
+
+## Important limitations
+
+- A colluding majority can defeat a simple quorum.
+- Platform-specific numerical behavior requires suitable comparison policies.
+- Registration limits reduce but do not eliminate Sybil attacks.
+- DRF throttling is best-effort abuse protection, not a strict atomic quota mechanism.
+- Production deployment still requires operational security, monitoring, backup, and recovery procedures.
+
+TrustGrid is an actively developed distributed-computing project.
