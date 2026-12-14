@@ -174,6 +174,16 @@ ASGI_APPLICATION = "config.asgi.application"
 # DATABASE CONFIGURATION
 # --------------------------------------------------
 
+TRUSTGRID_DB_PASSWORD = os.getenv("TRUSTGRID_DB_PASSWORD")
+
+if not TRUSTGRID_DB_PASSWORD:
+    if IS_PRODUCTION:
+        raise ImproperlyConfigured(
+            "TRUSTGRID_DB_PASSWORD must be configured in production."
+        )
+
+    TRUSTGRID_DB_PASSWORD = "trustgrid_dev_password"
+
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
@@ -185,10 +195,7 @@ DATABASES = {
             "TRUSTGRID_DB_USER",
             "trustgrid",
         ),
-        "PASSWORD": os.getenv(
-            "TRUSTGRID_DB_PASSWORD",
-            "trustgrid_dev_password",
-        ),
+"PASSWORD": TRUSTGRID_DB_PASSWORD,
         "HOST": os.getenv(
             "TRUSTGRID_DB_HOST",
             "127.0.0.1",

@@ -7,7 +7,7 @@ services:
     environment:
       POSTGRES_DB: trustgrid
       POSTGRES_USER: trustgrid
-      POSTGRES_PASSWORD: trustgrid_dev_password
+      POSTGRES_PASSWORD: ${TRUSTGRID_DB_PASSWORD:?Set TRUSTGRID_DB_PASSWORD in .env}
 
     ports:
       - "15432:5432"

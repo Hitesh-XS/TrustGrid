@@ -233,6 +233,39 @@ def test_admin_can_create_risk_review(
 
 
 @pytest.mark.django_db
+def test_client_cannot_forge_risk_review_reviewer(
+    admin_client,
+    admin_user,
+    assessment,
+):
+    User = get_user_model()
+    another_user = User.objects.create_user(
+        username="forged-reviewer",
+        password="test-password",
+    )
+
+    response = admin_client.post(
+        reverse(
+            "fraud-review-create",
+            args=[assessment.pk],
+        ),
+        {
+            "decision": "CONFIRMED",
+            "notes": "Reviewer identity must come from authentication.",
+            "reviewer_id": another_user.pk,
+        },
+        format="json",
+    )
+
+    assert response.status_code == 201
+    assert response.data["reviewer_id"] == admin_user.pk
+
+    review = WorkerRiskReview.objects.get(assessment=assessment)
+    assert review.reviewer_id == admin_user.pk
+    assert review.reviewer_id != another_user.pk
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize(
     "decision",
     [
