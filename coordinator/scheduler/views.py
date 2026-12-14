@@ -75,6 +75,7 @@ class WorkerResultView(APIView):
             error_status = {
                 "not_found": status.HTTP_404_NOT_FOUND,
                 "wrong_worker": status.HTTP_403_FORBIDDEN,
+                "worker_inactive": status.HTTP_403_FORBIDDEN,
                 "already_submitted": status.HTTP_409_CONFLICT,
                 "expired": status.HTTP_410_GONE,
                 "invalid_nonce": status.HTTP_403_FORBIDDEN,

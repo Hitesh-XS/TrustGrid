@@ -204,6 +204,13 @@ def settle_task_after_attempt_loss(task, now):
 def lease_next_task(worker):
     now = timezone.now()
 
+    if not Worker.objects.filter(
+        pk=worker.pk,
+        status=Worker.Status.ACTIVE,
+        owner__is_active=True,
+    ).exists():
+        return None
+
     # Expire a bounded batch of overdue leases. skip_locked allows
     # concurrent schedulers to process different expired instances.
     expiry_batch_size = max(
@@ -409,6 +416,14 @@ def submit_task_result(*, worker, instance_id, nonce, result):
 
     Returns (instance, error_code).
     """
+
+    if not Worker.objects.filter(
+        pk=worker.pk,
+        status=Worker.Status.ACTIVE,
+        owner__is_active=True,
+    ).exists():
+        return None, "worker_inactive"
+
     instance = (
         TaskInstance.objects.select_for_update(of=("self",))
         .select_related("task", "task__job", "worker")
