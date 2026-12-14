@@ -278,3 +278,31 @@ def test_create_job_rejects_invalid_replication_factor(
 
     assert Job.objects.count() == 0
     assert Task.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_regular_user_cannot_create_job(tg_owner):
+    from django.contrib.auth import get_user_model
+    from rest_framework.test import APIClient
+
+    user = get_user_model().objects.create_user(
+        username="regular-job-user",
+        password="test-password",
+        is_staff=False,
+    )
+    client = APIClient()
+    client.force_authenticate(user=user)
+
+    response = client.post(
+        "/api/jobs/",
+        {
+            "owner_id": tg_owner.id,
+            "name": "Unauthorized Job",
+            "tasks": [{"number": 1}],
+        },
+        format="json",
+    )
+
+    assert response.status_code == 403
+    assert Job.objects.count() == 0
+    assert Task.objects.count() == 0
