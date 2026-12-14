@@ -4,6 +4,7 @@ from django.core.exceptions import ValidationError
 from fraud.models import WorkerRiskAssessment, WorkerRiskReview
 from fraud.persistence import save_worker_risk_assessment
 from fraud.reviews import record_worker_risk_review
+from django.db import IntegrityError, transaction
 
 
 @pytest.fixture
@@ -239,3 +240,67 @@ def test_review_does_not_modify_worker(tg_worker, assessment, reviewer):
 
     assert worker.status == original_status
     assert worker.last_seen_at == original_last_seen
+
+
+@pytest.mark.django_db
+def test_database_rejects_bulk_review_update(assessment, reviewer):
+    review = record_worker_risk_review(
+        assessment=assessment,
+        reviewer=reviewer,
+        decision=WorkerRiskReview.Decision.MONITORING,
+        notes="Original review.",
+    )
+
+    with pytest.raises(IntegrityError):
+        with transaction.atomic():
+            WorkerRiskReview.objects.filter(pk=review.pk).update(
+                notes="Modified review.",
+            )
+
+    review.refresh_from_db()
+    assert review.notes == "Original review."
+    assert review.decision == WorkerRiskReview.Decision.MONITORING
+
+
+@pytest.mark.django_db
+def test_database_rejects_bulk_review_delete(assessment, reviewer):
+    review = record_worker_risk_review(
+        assessment=assessment,
+        reviewer=reviewer,
+        decision=WorkerRiskReview.Decision.CONFIRMED,
+        notes="Preserve this review.",
+    )
+
+    with pytest.raises(IntegrityError):
+        with transaction.atomic():
+            WorkerRiskReview.objects.filter(pk=review.pk).delete()
+
+    assert WorkerRiskReview.objects.filter(pk=review.pk).exists()
+
+    review.refresh_from_db()
+    assert review.notes == "Preserve this review."
+
+
+@pytest.mark.django_db
+def test_database_allows_new_immutable_reviews(assessment, reviewer):
+    first = record_worker_risk_review(
+        assessment=assessment,
+        reviewer=reviewer,
+        decision=WorkerRiskReview.Decision.MONITORING,
+        notes="First review.",
+    )
+
+    second = record_worker_risk_review(
+        assessment=assessment,
+        reviewer=reviewer,
+        decision=WorkerRiskReview.Decision.CONFIRMED,
+        notes="Second review.",
+    )
+
+    assert first.pk != second.pk
+    assert (
+        WorkerRiskReview.objects.filter(
+            assessment=assessment,
+        ).count()
+        == 2
+    )
