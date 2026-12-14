@@ -2,13 +2,13 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 import pytest
+from accounts.models import Worker
 from django.db import close_old_connections
 from jobs.models import Job, Task
 from ledger.models import CreditTransaction
 from ledger.services import get_worker_credit_balance
 from reputation.models import ReputationEvent, WorkerReputation
 from scheduler.models import TaskInstance
-from accounts.models import Worker
 from scheduler.services import lease_next_task, submit_task_result
 
 
@@ -967,6 +967,54 @@ def test_ineligible_worker_cannot_submit_directly(
     worker, _ = tg_worker
 
     Worker.objects.filter(pk=worker.pk).update(status=worker_status)
+
+    instance, error = submit_task_result(
+        worker=worker,
+        instance_id=leased_task["instance_id"],
+        nonce=leased_task["nonce"],
+        result={"value": 30},
+    )
+
+    assert instance is None
+    assert error == "worker_inactive"
+
+    stored_instance = TaskInstance.objects.get(pk=leased_task["instance_id"])
+    assert stored_instance.status == TaskInstance.Status.LEASED
+    assert stored_instance.result_payload is None
+
+
+@pytest.mark.django_db
+def test_inactive_owner_cannot_lease_directly(tg_worker, tg_owner):
+    worker, _ = tg_worker
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Inactive Owner Lease Job",
+        task_count=1,
+    )
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"value": 42},
+    )
+
+    tg_owner.is_active = False
+    tg_owner.save(update_fields=["is_active"])
+
+    assert lease_next_task(worker) is None
+
+    task.refresh_from_db()
+    assert task.status == Task.Status.PENDING
+    assert task.attempt_count == 0
+    assert task.instances.count() == 0
+
+
+@pytest.mark.django_db
+def test_inactive_owner_cannot_submit_directly(tg_worker, leased_task, tg_owner):
+    worker, _ = tg_worker
+
+    tg_owner.is_active = False
+    tg_owner.save(update_fields=["is_active"])
 
     instance, error = submit_task_result(
         worker=worker,

@@ -1,4 +1,3 @@
-
 from django.core.exceptions import ValidationError
 from django.db import transaction
 
@@ -17,10 +16,14 @@ def create_worker(owner: Owner, name: str) -> tuple[Worker, str]:
     if owner.pk is None:
         raise ValidationError("Owner must be saved before worker registration.")
 
-    locked_owner = Owner.objects.select_for_update().filter(
-        pk=owner.pk,
-        is_active=True,
-    ).first()
+    locked_owner = (
+        Owner.objects.select_for_update()
+        .filter(
+            pk=owner.pk,
+            is_active=True,
+        )
+        .first()
+    )
 
     if locked_owner is None:
         raise ValidationError("Owner does not exist or is inactive.")
