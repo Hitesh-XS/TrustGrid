@@ -1,7 +1,9 @@
 import pytest
 from accounts.models import Owner, Worker
 from accounts.security import hash_api_key
+from accounts.services import create_worker
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
 from rest_framework.test import APIClient
 
 
@@ -163,4 +165,28 @@ def test_registration_requires_owner_id(admin_client):
     )
 
     assert response.status_code == 400
+    assert Worker.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_create_worker_rejects_inactive_owner(owner):
+    owner.is_active = False
+    owner.save(update_fields=["is_active"])
+
+    with pytest.raises(ValidationError, match="inactive"):
+        create_worker(owner=owner, name="Inactive Owner Worker")
+
+    assert Worker.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_create_worker_rejects_unsaved_owner():
+    unsaved_owner = Owner(
+        name="Unsaved Organization",
+        slug="unsaved-organization",
+    )
+
+    with pytest.raises(ValidationError, match="saved"):
+        create_worker(owner=unsaved_owner, name="Unsaved Owner Worker")
+
     assert Worker.objects.count() == 0

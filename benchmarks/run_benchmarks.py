@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 import statistics
 import sys
 import time
@@ -22,6 +23,7 @@ import django  # noqa: E402
 
 django.setup()
 
+
 from accounts.models import Owner, Worker  # noqa: E402
 from accounts.services import create_worker  # noqa: E402
 from django.db import close_old_connections, connection  # noqa: E402
@@ -35,7 +37,62 @@ from scheduler.services import (  # noqa: E402
     lease_next_task,
     submit_task_result,
 )
-from validation.models import GoldenTaskAssignment  # noqa: E402
+from validation.golden import assign_golden_task, register_golden_task  # noqa: E402
+from validation.models import GoldenTaskAssignment, TaskValidation  # noqa: E402
+
+
+def normalize_sql(sql):
+    """Normalize SQL whitespace and literal values for fingerprinting."""
+    sql = re.sub(
+        r'(\bDECLARE\s+)"[^"]+"',
+        r'\1"?"',
+        sql,
+        flags=re.IGNORECASE,
+    )
+    sql = re.sub(r"'(?:''|[^'])*'", "?", sql)
+    sql = re.sub(
+        r"(?<![\w.])[-+]?\d+(?:\.\d+)?(?![\w.])",
+        "?",
+        sql,
+    )
+    return " ".join(sql.split())
+
+
+def print_sql_summary(queries, title, limit=20):
+    """Print SQL statements grouped by normalized query text."""
+    grouped = {}
+
+    for query in queries:
+        sql = normalize_sql(query["sql"])
+        duration = float(query["time"])
+
+        if sql not in grouped:
+            grouped[sql] = {
+                "count": 0,
+                "total_time": 0.0,
+                "max_time": 0.0,
+            }
+
+        stats = grouped[sql]
+        stats["count"] += 1
+        stats["total_time"] += duration
+        stats["max_time"] = max(stats["max_time"], duration)
+
+    print(f"\n{title}")
+    print("-" * len(title))
+
+    ranked = sorted(
+        grouped.items(),
+        key=lambda item: item[1]["total_time"],
+        reverse=True,
+    )
+
+    for index, (sql, stats) in enumerate(ranked[:limit], start=1):
+        print(f"\n{index}. Calls: {stats['count']}")
+        print(f"   Total SQL time: {stats['total_time'] * 1000:.2f} ms")
+        print(f"   Average time:   {stats['total_time'] / stats['count'] * 1000:.2f} ms")
+        print(f"   Maximum time:   {stats['max_time'] * 1000:.2f} ms")
+        print(f"   SQL: {sql[:1200]}")
 
 
 def percentile(values, percentile_value):
@@ -196,24 +253,29 @@ def run_scheduler_benchmark(*, tasks_per_job, owner, worker):
 
 
 def profile_task_lease(*, owner, worker):
-    """Profile SQL queries for one successful task lease."""
+    """Profile SQL queries across a batch of successful task leases."""
+    batch_size = 20
+
     create_job(
         owner=owner,
         name="Lease Query Profile Job",
         metadata={"benchmark": True, "query_profile": True},
-        task_payloads=[{"operation": "add", "values": [10, 20]}],
+        task_payloads=[{"operation": "add", "values": [10, 20]} for _ in range(batch_size)],
         replication_factor=1,
     )
+
+    leases = []
 
     connection.queries_log.clear()
 
     with CaptureQueriesContext(connection) as queries:
-        lease = lease_next_task(worker)
+        for _ in range(batch_size):
+            lease = lease_next_task(worker)
 
-    if lease is None:
-        raise RuntimeError("Query profiling lease failed.")
+            if lease is None:
+                raise RuntimeError("Query profiling lease failed.")
 
-    instance, nonce = lease
+            leases.append(lease)
 
     candidate_queries = [
         query["sql"]
@@ -239,25 +301,32 @@ def profile_task_lease(*, owner, worker):
 
     print("\nSaved complete candidate query to benchmark-candidate-query.sql.")
 
-    submitted_instance, error_code = submit_task_result(
-        worker=worker,
-        instance_id=instance.id,
-        nonce=nonce,
-        result={"value": 30},
-    )
+    for instance, nonce in leases:
+        submitted_instance, error_code = submit_task_result(
+            worker=worker,
+            instance_id=instance.id,
+            nonce=nonce,
+            result={"value": 30},
+        )
 
-    if error_code is not None:
-        raise RuntimeError(f"Could not complete profiling task: {error_code}")
+        if error_code is not None:
+            raise RuntimeError(f"Could not complete profiling task: {error_code}")
 
-    if submitted_instance.status != TaskInstance.Status.VALID:
-        raise RuntimeError("Profiling task was not validated.")
+        if submitted_instance.status != TaskInstance.Status.VALID:
+            raise RuntimeError("Profiling task was not validated.")
 
     durations = [float(query["time"]) for query in queries.captured_queries]
 
     print("\nTask leasing SQL profile")
     print("------------------------")
-    print(f"Total SQL queries: {len(queries)}")
+    print(f"Successful leases: {len(leases)}")
+    print(f"Total SQL queries: {len(queries.captured_queries)}")
     print(f"Total SQL time:    {sum(durations) * 1000:.2f} ms")
+
+    print_sql_summary(
+        queries.captured_queries,
+        "Task leasing SQL grouped summary",
+    )
 
     slowest_queries = sorted(
         queries.captured_queries,
@@ -270,9 +339,249 @@ def profile_task_lease(*, owner, worker):
 
     for index, query in enumerate(slowest_queries, start=1):
         print(f"\n{index}. {float(query['time']) * 1000:.2f} ms")
-        print(query["sql"])
+        print(query["sql"][:2000])
 
-    print("\nProfiling task completed successfully.")
+    print("\nBatch profiling completed successfully.")
+
+
+def profile_golden_task_lease(*, owner, worker):
+    """Profile golden-task leasing and explain its candidate query."""
+    batch_size = 20
+
+    job = create_job(
+        owner=owner,
+        name="Golden Task Lease Profile Job",
+        metadata={"benchmark": True, "query_profile": True, "golden": True},
+        task_payloads=[
+            {"task_type": "addition", "operation": "add", "values": [10, 20]}
+            for _ in range(batch_size)
+        ],
+        replication_factor=1,
+    )
+
+    tasks = list(job.tasks.order_by("sequence"))
+
+    for task in tasks:
+        golden_task = register_golden_task(
+            task=task,
+            reference_result={"value": 30},
+        )
+        assign_golden_task(
+            golden_task=golden_task,
+            worker=worker,
+        )
+
+    connection.queries_log.clear()
+
+    # Capture the first lease separately so EXPLAIN is excluded
+    # from the SQL timing summary.
+    with CaptureQueriesContext(connection) as first_queries:
+        first_lease = lease_next_task(worker)
+
+    if first_lease is None:
+        raise RuntimeError("Golden task profiling lease failed.")
+
+    leases = [first_lease]
+
+    candidate_queries = [
+        query["sql"]
+        for query in first_queries.captured_queries
+        if query["sql"].lstrip().startswith("DECLARE")
+        and "jobs_task" in query["sql"]
+        and "validation_goldentask" in query["sql"]
+        and "validation_goldentaskassignment" in query["sql"]
+    ]
+
+    if not candidate_queries:
+        raise RuntimeError("Golden candidate task SQL was not captured.")
+
+    candidate_sql = candidate_queries[0].split(" CURSOR FOR ", 1)[1]
+
+    with open(
+        "benchmark-golden-candidate-query.sql",
+        "w",
+        encoding="utf-8",
+    ) as query_file:
+        query_file.write(candidate_sql)
+        query_file.write(";\n")
+
+    # The first task is now leased. The remaining 19 tasks still
+    # have pending golden assignments and are eligible for selection.
+    print("\nGolden candidate query execution plan")
+    print("--------------------------------------")
+
+    with connection.cursor() as cursor:
+        cursor.execute("EXPLAIN (ANALYZE, BUFFERS, VERBOSE) " + candidate_sql)
+        execution_plan = cursor.fetchall()
+
+    for row in execution_plan:
+        print(row[0])
+
+    # Capture the remaining 19 successful leases.
+    with CaptureQueriesContext(connection) as remaining_queries:
+        for _ in range(batch_size - 1):
+            lease = lease_next_task(worker)
+
+            if lease is None:
+                raise RuntimeError("Golden task profiling lease failed.")
+
+            leases.append(lease)
+
+    captured_queries = [
+        *first_queries.captured_queries,
+        *remaining_queries.captured_queries,
+    ]
+
+    # Complete and validate all 20 golden tasks.
+    for instance, nonce in leases:
+        submitted_instance, error_code = submit_task_result(
+            worker=worker,
+            instance_id=instance.id,
+            nonce=nonce,
+            result={"value": 30},
+        )
+
+        if error_code is not None:
+            raise RuntimeError(f"Golden profiling submission failed: {error_code}")
+
+        if submitted_instance.status != TaskInstance.Status.VALID:
+            raise RuntimeError("Golden profiling task was not validated.")
+
+    print("\nGolden-task leasing SQL profile")
+    print("--------------------------------")
+    print(f"Golden tasks registered: {len(tasks)}")
+
+    assignment_count = GoldenTaskAssignment.objects.filter(
+        golden_task__task__job=job,
+    ).count()
+
+    print(f"Golden assignments:      {assignment_count}")
+    print(f"Successful leases:       {len(leases)}")
+    print(f"Captured SQL queries:    {len(captured_queries)}")
+
+    total_sql_time = sum(float(query["time"]) for query in captured_queries)
+    print(f"Total SQL time:          {total_sql_time * 1000:.2f} ms")
+
+    print_sql_summary(
+        captured_queries,
+        "Golden-task leasing SQL grouped summary",
+    )
+
+    print("\nSaved candidate SQL to benchmark-golden-candidate-query.sql.")
+
+
+def profile_golden_task_scale(*, owner, worker):
+    """Explain golden-task candidate selection with 1,000 assignments."""
+    batch_size = 1000
+
+    job = create_job(
+        owner=owner,
+        name="Golden Task Scale Profile Job",
+        metadata={
+            "benchmark": True,
+            "query_profile": True,
+            "golden": True,
+            "scale": batch_size,
+        },
+        task_payloads=[
+            {
+                "task_type": "addition",
+                "operation": "add",
+                "values": [10, 20],
+            }
+            for _ in range(batch_size)
+        ],
+        replication_factor=1,
+    )
+
+    tasks = job.tasks.order_by("sequence").iterator(chunk_size=200)
+
+    for task in tasks:
+        golden_task = register_golden_task(
+            task=task,
+            reference_result={"value": 30},
+        )
+        assign_golden_task(
+            golden_task=golden_task,
+            worker=worker,
+        )
+
+    print("\nLarge golden-task candidate query execution plan")
+    print("------------------------------------------------")
+
+    # Lease one task so the plan measures the remaining eligible tasks.
+    lease = lease_next_task(worker)
+
+    if lease is None:
+        raise RuntimeError("Could not lease a large golden profiling task.")
+
+    candidate_queries = [
+        query["sql"]
+        for query in connection.queries
+        if query["sql"].lstrip().startswith("DECLARE")
+        and "jobs_task" in query["sql"]
+        and "validation_goldentask" in query["sql"]
+        and "validation_goldentaskassignment" in query["sql"]
+    ]
+
+    if not candidate_queries:
+        raise RuntimeError("Large golden candidate task SQL was not captured.")
+
+    candidate_sql = candidate_queries[-1].split(" CURSOR FOR ", 1)[1]
+
+    with open(
+        "benchmark-golden-scale-candidate-query.sql",
+        "w",
+        encoding="utf-8",
+    ) as query_file:
+        query_file.write(candidate_sql)
+        query_file.write(";\n")
+
+    with connection.cursor() as cursor:
+        cursor.execute("EXPLAIN (ANALYZE, BUFFERS, VERBOSE) " + candidate_sql)
+        execution_plan = cursor.fetchall()
+
+    for row in execution_plan:
+        print(row[0])
+
+    instance, nonce = lease
+
+    submitted_instance, error_code = submit_task_result(
+        worker=worker,
+        instance_id=instance.id,
+        nonce=nonce,
+        result={"value": 30},
+    )
+
+    if error_code is not None:
+        raise RuntimeError(f"Large golden profiling submission failed: {error_code}")
+
+    if submitted_instance.status != TaskInstance.Status.VALID:
+        raise RuntimeError("Large golden profiling task was not validated.")
+
+    GoldenTaskAssignment.objects.filter(
+        golden_task__task__job=job,
+        status=GoldenTaskAssignment.Status.PENDING,
+    ).update(
+        status=GoldenTaskAssignment.Status.EXPIRED,
+    )
+
+    assignment_count = GoldenTaskAssignment.objects.filter(
+        golden_task__task__job=job,
+    ).count()
+
+    remaining_count = job.tasks.filter(
+        status__in=["pending", "active"],
+    ).count()
+
+    print("\nLarge golden-task profile summary")
+    print("---------------------------------")
+    print(f"Golden tasks registered: {batch_size}")
+    print(f"Golden assignments:      {assignment_count}")
+    print(f"Remaining eligible tasks: {remaining_count}")
+    print("Successful leases:       1")
+    print("Validated submissions:   1")
+    print("\nSaved candidate SQL to benchmark-golden-scale-candidate-query.sql.")
 
 
 def profile_result_submission(*, owner, worker):
@@ -328,10 +637,121 @@ def profile_result_submission(*, owner, worker):
         print(query["sql"][:1500])
 
 
+def profile_replicated_submission(*, owner, worker):
+    """Profile both submissions for a replication-factor-2 task."""
+    second_worker, _ = create_worker(
+        owner,
+        "Replicated Profile Worker",
+    )
+
+    job = create_job(
+        owner=owner,
+        name="Replicated Submission Profile Job",
+        metadata={"benchmark": True, "query_profile": True},
+        task_payloads=[{"operation": "add", "values": [10, 20]}],
+        replication_factor=2,
+    )
+
+    task = job.tasks.get()
+
+    first_lease = lease_next_task(worker)
+    second_lease = lease_next_task(second_worker)
+
+    if first_lease is None or second_lease is None:
+        raise RuntimeError("Could not lease both task replicas.")
+
+    first_instance, first_nonce = first_lease
+    second_instance, second_nonce = second_lease
+
+    if first_instance.task_id != task.id or second_instance.task_id != task.id:
+        raise RuntimeError("Workers did not lease the same task.")
+
+    def capture_submission(label, instance, nonce, submitting_worker):
+        connection.queries_log.clear()
+
+        with CaptureQueriesContext(connection) as queries:
+            submitted_instance, error_code = submit_task_result(
+                worker=submitting_worker,
+                instance_id=instance.pk,
+                nonce=nonce,
+                result={"value": 30},
+            )
+
+        if error_code is not None:
+            raise RuntimeError(f"{label} failed: {error_code}")
+
+        durations = [float(query["time"]) for query in queries.captured_queries]
+
+        print(f"\n{label}")
+        print("-" * len(label))
+        print(f"Result status:    {submitted_instance.status}")
+        print(f"Total SQL queries: {len(queries)}")
+        print(f"Total SQL time:    {sum(durations) * 1000:.2f} ms")
+
+        for index, query in enumerate(
+            sorted(
+                queries.captured_queries,
+                key=lambda item: float(item["time"]),
+                reverse=True,
+            )[:15],
+            start=1,
+        ):
+            print(f"\n{index}. {float(query['time']) * 1000:.2f} ms")
+            print(query["sql"][:1500])
+
+        return submitted_instance
+
+    first_result = capture_submission(
+        "Replicated submission 1 (quorum incomplete)",
+        first_instance,
+        first_nonce,
+        worker,
+    )
+
+    if first_result.status != TaskInstance.Status.SUBMITTED:
+        raise RuntimeError("First replica should remain SUBMITTED.")
+
+    second_result = capture_submission(
+        "Replicated submission 2 (quorum decision)",
+        second_instance,
+        second_nonce,
+        second_worker,
+    )
+
+    second_result.refresh_from_db()
+
+    if second_result.status != TaskInstance.Status.VALID:
+        raise RuntimeError("Second replica did not reach VALID status.")
+
+    task.refresh_from_db()
+
+    if task.status != task.Status.COMPLETE:
+        raise RuntimeError("Replicated profiling task did not complete.")
+
+    validation = TaskValidation.objects.get(task=task)
+
+    print("\nReplicated validation outcome")
+    print("-----------------------------")
+    print(f"Task status:          {task.status}")
+    print(f"Validation status:    {validation.status}")
+    print(f"Accepted result:      {validation.accepted_result}")
+    print(f"Platform class:       {validation.platform_class}")
+    print(f"Agreeing workers:     {validation.agreeing_worker_ids}")
+    print(f"Dissenting workers:   {validation.dissenting_worker_ids}")
+    has_golden_assignment = GoldenTaskAssignment.objects.filter(
+        task_instance__in=[first_instance, second_instance],
+    ).exists()
+    print(f"Golden reference:     {has_golden_assignment}")
+
+    print("\nReplicated submission profiling completed successfully.")
+
+
 def monitor_database_activity(stop_event, metrics, interval=0.01):
-    """Sample PostgreSQL activity and aggregate observed lock blockers."""
+    """Sample PostgreSQL activity and track distinct observed lock waits."""
     close_old_connections()
     observed_waits = {}
+    with connection.cursor() as cursor:
+        cursor.execute("SET statement_timeout = '1000ms'")
 
     try:
         while not stop_event.is_set():
@@ -341,9 +761,7 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
                         """
                         SELECT
                             COUNT(*),
-                            COUNT(*) FILTER (
-                                WHERE state = 'active'
-                            ),
+                            COUNT(*) FILTER (WHERE state = 'active'),
                             COUNT(*) FILTER (
                                 WHERE wait_event_type = 'Lock'
                             )
@@ -378,38 +796,55 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
                             waiting_lock.transactionid,
                             blocker_lock.mode,
                             blocker_lock.granted,
-                            blocker_lock.transactionid
+                            blocker_lock.transactionid,
+                            jsonb_build_array(
+                                waiting_lock.database,
+                                waiting_lock.relation,
+                                waiting_lock.page,
+                                waiting_lock.tuple,
+                                waiting_lock.virtualxid,
+                                waiting_lock.transactionid,
+                                waiting_lock.classid,
+                                waiting_lock.objid,
+                                waiting_lock.objsubid
+                            )::text
                         FROM pg_stat_activity AS waiting
                         CROSS JOIN LATERAL
                             unnest(pg_blocking_pids(waiting.pid))
                             AS blocked_by(pid)
                         LEFT JOIN pg_stat_activity AS blocker
                             ON blocker.pid = blocked_by.pid
-                        LEFT JOIN pg_locks AS waiting_lock
+                        JOIN pg_locks AS waiting_lock
                             ON waiting_lock.pid = waiting.pid
                            AND waiting_lock.granted = FALSE
-                        LEFT JOIN pg_locks AS blocker_lock
-                            ON blocker_lock.pid = blocker.pid
-                           AND blocker_lock.granted = TRUE
-                           AND blocker_lock.locktype = waiting_lock.locktype
-                           AND blocker_lock.database
-                               IS NOT DISTINCT FROM waiting_lock.database
-                           AND blocker_lock.relation
-                               IS NOT DISTINCT FROM waiting_lock.relation
-                           AND blocker_lock.page
-                               IS NOT DISTINCT FROM waiting_lock.page
-                           AND blocker_lock.tuple
-                               IS NOT DISTINCT FROM waiting_lock.tuple
-                           AND blocker_lock.virtualxid
-                               IS NOT DISTINCT FROM waiting_lock.virtualxid
-                           AND blocker_lock.transactionid
-                               IS NOT DISTINCT FROM waiting_lock.transactionid
-                           AND blocker_lock.classid
-                               IS NOT DISTINCT FROM waiting_lock.classid
-                           AND blocker_lock.objid
-                               IS NOT DISTINCT FROM waiting_lock.objid
-                           AND blocker_lock.objsubid
-                               IS NOT DISTINCT FROM waiting_lock.objsubid
+                        LEFT JOIN LATERAL (
+                            SELECT
+                                candidate.mode,
+                                candidate.granted,
+                                candidate.transactionid
+                            FROM pg_locks AS candidate
+                            WHERE candidate.pid = blocker.pid
+                              AND candidate.locktype = waiting_lock.locktype
+                              AND candidate.database
+                                  IS NOT DISTINCT FROM waiting_lock.database
+                              AND candidate.relation
+                                  IS NOT DISTINCT FROM waiting_lock.relation
+                              AND candidate.page
+                                  IS NOT DISTINCT FROM waiting_lock.page
+                              AND candidate.tuple
+                                  IS NOT DISTINCT FROM waiting_lock.tuple
+                              AND candidate.virtualxid
+                                  IS NOT DISTINCT FROM waiting_lock.virtualxid
+                              AND candidate.transactionid
+                                  IS NOT DISTINCT FROM waiting_lock.transactionid
+                              AND candidate.classid
+                                  IS NOT DISTINCT FROM waiting_lock.classid
+                              AND candidate.objid
+                                  IS NOT DISTINCT FROM waiting_lock.objid
+                              AND candidate.objsubid
+                                  IS NOT DISTINCT FROM waiting_lock.objsubid
+                            LIMIT 1
+                        ) AS blocker_lock ON TRUE
                         WHERE waiting.datname = current_database()
                           AND waiting.pid != pg_backend_pid()
                           AND waiting.wait_event_type = 'Lock'
@@ -422,20 +857,11 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
 
                 with metrics["lock"]:
                     metrics["samples"] += 1
-                    metrics["max_connections"] = max(
-                        metrics["max_connections"],
-                        total,
-                    )
-                    metrics["max_active"] = max(
-                        metrics["max_active"],
-                        active,
-                    )
-                    metrics["max_lock_waiting"] = max(
-                        metrics["max_lock_waiting"],
-                        lock_waiting,
-                    )
+                    metrics["max_connections"] = max(metrics["max_connections"], total)
+                    metrics["max_active"] = max(metrics["max_active"], active)
+                    metrics["max_lock_waiting"] = max(metrics["max_lock_waiting"], lock_waiting)
 
-                    current_pids = set()
+                    current_waits = set()
 
                     for detail in lock_details:
                         (
@@ -456,21 +882,37 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
                             blocker_mode,
                             blocker_granted,
                             blocker_transactionid,
+                            lock_identity,
                         ) = detail
 
-                        current_pids.add(pid)
+                        wait_key = (
+                            pid,
+                            blocker_pid,
+                            lock_type,
+                            lock_identity,
+                        )
+                        current_waits.add(wait_key)
 
-                        if pid not in observed_waits:
-                            observed_waits[pid] = {
+                        if wait_key not in observed_waits:
+                            observed_waits[wait_key] = {
                                 "started": now,
+                                "last_seen": now,
                                 "samples": 0,
                             }
+                            metrics["lock_wait_episodes"] += 1
 
-                        observed_waits[pid]["samples"] += 1
+                        episode = observed_waits[wait_key]
+                        episode["last_seen"] = now
+                        episode["samples"] += 1
 
-                        observed_duration = now - observed_waits[pid]["started"]
+                        observed_duration = episode["last_seen"] - episode["started"]
+                        observed_duration_ms = observed_duration * 1000
 
                         metrics["lock_observations"] += 1
+                        metrics["max_observed_wait_ms"] = max(
+                            metrics["max_observed_wait_ms"],
+                            observed_duration_ms,
+                        )
 
                         key = (
                             waiting_query[:300],
@@ -486,27 +928,27 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
                         if key not in summary:
                             summary[key] = {
                                 "count": 0,
+                                "samples": 0,
                                 "max_observed_wait_ms": 0.0,
                             }
 
-                        summary[key]["count"] += 1
+                        summary[key]["samples"] += 1
                         summary[key]["max_observed_wait_ms"] = max(
                             summary[key]["max_observed_wait_ms"],
-                            observed_duration * 1000,
+                            observed_duration_ms,
                         )
 
-                        metrics["max_observed_wait_ms"] = max(
-                            metrics["max_observed_wait_ms"],
-                            observed_duration * 1000,
-                        )
+                        if episode["samples"] == 1:
+                            summary[key]["count"] += 1
 
                         if len(metrics["lock_details"]) < 30:
-                            if detail not in metrics["lock_details"]:
-                                metrics["lock_details"].append(detail)
+                            example = detail[:17]
+                            if example not in metrics["lock_details"]:
+                                metrics["lock_details"].append(example)
 
-                    for pid in list(observed_waits):
-                        if pid not in current_pids:
-                            del observed_waits[pid]
+                    for wait_key in list(observed_waits):
+                        if wait_key not in current_waits:
+                            del observed_waits[wait_key]
 
             except Exception as exc:
                 with metrics["lock"]:
@@ -651,6 +1093,7 @@ def run_concurrent_scheduler_benchmark(
         "max_active": 0,
         "max_lock_waiting": 0,
         "lock_observations": 0,
+        "lock_wait_episodes": 0,
         "max_observed_wait_ms": 0.0,
         "blocker_summary": {},
         "errors": [],
@@ -746,8 +1189,9 @@ def run_concurrent_scheduler_benchmark(
 
     print("\nLock contention summary")
     print("-----------------------")
-    print(f"Total lock-wait observations: {monitor_metrics['lock_observations']}")
-    print(f"Longest continuously observed wait: {monitor_metrics['max_observed_wait_ms']:.2f} ms")
+    print(f"Unique observed wait episodes: {monitor_metrics['lock_wait_episodes']}")
+    print(f"Total lock-wait observations:  {monitor_metrics['lock_observations']}")
+    print(f"Longest observed wait:         {monitor_metrics['max_observed_wait_ms']:.2f} ms")
 
     blockers = sorted(
         monitor_metrics["blocker_summary"].items(),
@@ -765,7 +1209,8 @@ def run_concurrent_scheduler_benchmark(
             blocker_mode,
         ) = queries
 
-        print(f"\n{index}. Observations: {stats['count']}")
+        print(f"\n{index}. Wait episodes: {stats['count']}")
+        print(f"Repeated samples: {stats['samples']}")
         print(f"Longest observed wait: {stats['max_observed_wait_ms']:.2f} ms")
         print(f"Waiting query: {waiting_query[:2000]}")
         print(f"Blocking query: {(blocker_query or '')[:2000]}")
@@ -916,7 +1361,22 @@ def main():
             worker=worker,
         )
 
+        profile_golden_task_lease(
+            owner=scheduler_owner,
+            worker=worker,
+        )
+
+        profile_golden_task_scale(
+            owner=scheduler_owner,
+            worker=worker,
+        )
+
         profile_result_submission(
+            owner=scheduler_owner,
+            worker=worker,
+        )
+
+        profile_replicated_submission(
             owner=scheduler_owner,
             worker=worker,
         )

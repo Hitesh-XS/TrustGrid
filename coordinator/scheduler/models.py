@@ -15,11 +15,14 @@ class TaskInstance(models.Model):
         "jobs.Task",
         on_delete=models.CASCADE,
         related_name="instances",
+        db_index=False,
     )
+
     worker = models.ForeignKey(
         "accounts.Worker",
         on_delete=models.PROTECT,
         related_name="task_instances",
+        db_index=False,
     )
     status = models.CharField(
         max_length=20,

@@ -1,5 +1,7 @@
 """Prepare historical worker features for cohort anomaly detection."""
 
+import math
+
 import numpy as np
 
 FEATURE_NAMES = (
@@ -20,16 +22,25 @@ def _validate_count(name, value):
 
 
 def _validate_rate(name, value):
-    if (
-        value is None
-        or isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not np.isfinite(value)
-        or not 0 <= value <= 1
-    ):
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number between 0 and 1.")
+
+    try:
+        finite = math.isfinite(float(value))
+    except (OverflowError, TypeError, ValueError):
+        finite = False
+
+    if not finite or not 0 <= value <= 1:
         raise ValueError(f"{name} must be a number between 0 and 1.")
 
     return float(value)
+
+
+def _validate_optional_rate(name, value):
+    if value is None:
+        return None
+
+    return _validate_rate(name, value)
 
 
 def _validate_minimum(name, value):
@@ -115,18 +126,13 @@ def prepare_cohort_features(
         if sample_size != execution_count:
             raise ValueError("sample_size must match execution_count.")
 
-        if execution_count < min_execution_samples:
-            excluded[worker_id] = (
-                f"Insufficient execution samples "
-                f"({execution_count}; {min_execution_samples} required)."
-            )
-            continue
-
-        invalid_rate = _validate_rate(
+        # Validate supplied evidence before deciding whether the worker
+        # has enough execution history to enter the model.
+        invalid_rate = _validate_optional_rate(
             "invalid_rate",
             features.get("invalid_rate"),
         )
-        submission_rate = _validate_rate(
+        submission_rate = _validate_optional_rate(
             "submission_rate",
             features.get("submission_rate"),
         )
@@ -136,17 +142,10 @@ def prepare_cohort_features(
             features.get("golden_sample_size"),
         )
 
-        golden_accuracy = features.get("golden_accuracy")
-
-        golden_available = golden_samples >= min_golden_samples and golden_accuracy is not None
-
-        if golden_available:
-            golden_failure_rate = 1 - _validate_rate(
-                "golden_accuracy",
-                golden_accuracy,
-            )
-        else:
-            golden_failure_rate = None
+        golden_accuracy = _validate_optional_rate(
+            "golden_accuracy",
+            features.get("golden_accuracy"),
+        )
 
         accepted = _validate_count(
             "accepted_outcomes",
@@ -158,18 +157,34 @@ def prepare_cohort_features(
         )
 
         reputation_samples = accepted + rejected
-        reputation_rate = features.get("reputation_rejection_rate")
+
+        reputation_rate = _validate_optional_rate(
+            "reputation_rejection_rate",
+            features.get("reputation_rejection_rate"),
+        )
+
+        if execution_count < min_execution_samples:
+            excluded[worker_id] = (
+                f"Insufficient execution samples "
+                f"({execution_count}; {min_execution_samples} required)."
+            )
+            continue
+
+        if invalid_rate is None or submission_rate is None:
+            raise ValueError(
+                "Workers with sufficient execution history must have "
+                "invalid_rate and submission_rate."
+            )
+
+        golden_available = golden_samples >= min_golden_samples and golden_accuracy is not None
+
+        golden_failure_rate = 1 - golden_accuracy if golden_available else None
 
         reputation_available = (
             reputation_samples >= min_reputation_samples and reputation_rate is not None
         )
 
-        if reputation_available:
-            reputation_rate = _validate_rate(
-                "reputation_rejection_rate",
-                reputation_rate,
-            )
-        else:
+        if not reputation_available:
             reputation_rate = None
 
         prepared.append(
@@ -221,10 +236,16 @@ def prepare_cohort_features(
             ]
         )
 
-    matrix = np.asarray(matrix_rows, dtype=np.float64).reshape(
+    matrix = np.asarray(
+        matrix_rows,
+        dtype=np.float64,
+    ).reshape(
         len(matrix_rows),
         len(FEATURE_NAMES),
     )
+
+    if not np.isfinite(matrix).all():
+        raise ValueError("Prepared feature matrix contains non-finite values.")
 
     return {
         "worker_ids": tuple(worker_ids),

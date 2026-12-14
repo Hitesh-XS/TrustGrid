@@ -271,3 +271,79 @@ def test_persist_cohort_assessments_includes_ml_excluded_workers(
     assert excluded_assessment.risk_level == "LOW"
     assert excluded_assessment.anomaly_score is None
     assert excluded_assessment.is_anomaly is None
+
+
+@pytest.mark.django_db
+def test_cohort_rejects_duplicate_workers(tg_worker):
+    worker, _ = tg_worker
+
+    with pytest.raises(ValueError, match="duplicate workers"):
+        assess_worker_cohort_anomalies(
+            workers=[worker, worker],
+        )
+
+
+@pytest.mark.django_db
+def test_cohort_rejects_deleted_worker(tg_worker):
+    worker, _ = tg_worker
+
+    worker_id = worker.pk
+    type(worker).objects.filter(pk=worker_id).delete()
+
+    with pytest.raises(ValueError, match="Worker does not exist"):
+        assess_worker_cohort_anomalies(
+            workers=[worker],
+        )
+
+
+@pytest.mark.django_db
+def test_empty_cohort_still_validates_window():
+    with pytest.raises(ValueError, match="positive integer"):
+        assess_worker_cohort_anomalies(
+            workers=[],
+            window_days=0,
+        )
+
+
+@pytest.mark.django_db
+def test_empty_cohort_rejects_invalid_policy():
+    with pytest.raises(ValueError, match="IsolationForestPolicy"):
+        assess_worker_cohort_anomalies(
+            workers=[],
+            policy={},
+        )
+
+
+@pytest.mark.django_db
+def test_persist_empty_cohort_validates_baseline_model_version():
+    with pytest.raises(ValueError, match="non-empty string"):
+        persist_worker_cohort_assessments(
+            workers=[],
+            baseline_model_version=" ",
+        )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "baseline_model_version",
+    [None, "", "   ", 123, {}, []],
+)
+def test_persist_cohort_rejects_invalid_model_version(
+    fraud_workers,
+    baseline_model_version,
+):
+    with pytest.raises(ValueError, match="non-empty string"):
+        persist_worker_cohort_assessments(
+            workers=fraud_workers,
+            baseline_model_version=baseline_model_version,
+        )
+
+
+@pytest.mark.django_db
+def test_persist_cohort_rejects_duplicate_workers(tg_worker):
+    worker, _ = tg_worker
+
+    with pytest.raises(ValueError, match="duplicate workers"):
+        persist_worker_cohort_assessments(
+            workers=[worker, worker],
+        )

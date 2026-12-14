@@ -24,6 +24,8 @@ class FraudAdminAPIView(APIView):
 
 
 class WorkerRiskAssessmentListView(FraudAdminAPIView):
+    throttle_scope = "fraud_read"
+
     def get(self, request):
         queryset = WorkerRiskAssessment.objects.select_related(
             "worker",
@@ -67,6 +69,8 @@ class WorkerRiskAssessmentListView(FraudAdminAPIView):
 
 
 class WorkerRiskAssessmentDetailView(FraudAdminAPIView):
+    throttle_scope = "fraud_read"
+
     def get(self, request, assessment_id):
         assessment = get_object_or_404(
             WorkerRiskAssessment.objects.select_related(
@@ -83,6 +87,8 @@ class WorkerRiskAssessmentDetailView(FraudAdminAPIView):
 
 
 class WorkerRiskReviewCreateView(FraudAdminAPIView):
+    throttle_scope = "fraud_review"
+
     def post(self, request, assessment_id):
         assessment = get_object_or_404(
             WorkerRiskAssessment,

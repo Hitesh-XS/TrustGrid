@@ -233,6 +233,39 @@ def test_admin_can_create_risk_review(
 
 
 @pytest.mark.django_db
+def test_client_cannot_forge_risk_review_reviewer(
+    admin_client,
+    admin_user,
+    assessment,
+):
+    User = get_user_model()
+    another_user = User.objects.create_user(
+        username="forged-reviewer",
+        password="test-password",
+    )
+
+    response = admin_client.post(
+        reverse(
+            "fraud-review-create",
+            args=[assessment.pk],
+        ),
+        {
+            "decision": "CONFIRMED",
+            "notes": "Reviewer identity must come from authentication.",
+            "reviewer_id": another_user.pk,
+        },
+        format="json",
+    )
+
+    assert response.status_code == 201
+    assert response.data["reviewer_id"] == admin_user.pk
+
+    review = WorkerRiskReview.objects.get(assessment=assessment)
+    assert review.reviewer_id == admin_user.pk
+    assert review.reviewer_id != another_user.pk
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize(
     "decision",
     [
@@ -440,3 +473,48 @@ def test_review_api_does_not_modify_worker_or_reputation(
     assert reputation.rejected_tasks == original_rejected
 
     assert ReputationEvent.objects.filter(worker=worker).count() == original_events
+
+
+@pytest.mark.django_db
+def test_unauthenticated_user_cannot_create_risk_review(assessment):
+    client = APIClient()
+
+    response = client.post(
+        reverse(
+            "fraud-review-create",
+            args=[assessment.pk],
+        ),
+        {
+            "decision": "CONFIRMED",
+            "notes": "Unauthorized review.",
+        },
+        format="json",
+    )
+
+    assert response.status_code in (401, 403)
+    assert WorkerRiskReview.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_session_authenticated_admin_requires_csrf(admin_user, assessment):
+    client = APIClient(enforce_csrf_checks=True)
+
+    assert client.login(
+        username="fraud-admin",
+        password="test-password",
+    )
+
+    response = client.post(
+        reverse(
+            "fraud-review-create",
+            args=[assessment.pk],
+        ),
+        {
+            "decision": "CONFIRMED",
+            "notes": "CSRF protection test.",
+        },
+        format="json",
+    )
+
+    assert response.status_code == 403
+    assert WorkerRiskReview.objects.count() == 0

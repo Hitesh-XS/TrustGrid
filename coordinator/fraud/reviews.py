@@ -33,9 +33,13 @@ def record_worker_risk_review(
         raise ValidationError("Reviewer must be saved before review.")
 
     User = get_user_model()
+    reviewer_record = User.objects.filter(pk=reviewer.pk).first()
 
-    if not User.objects.filter(pk=reviewer.pk).exists():
+    if reviewer_record is None:
         raise ValidationError("Reviewer does not exist.")
+
+    if not reviewer_record.is_active or not reviewer_record.is_staff:
+        raise ValidationError("Reviewer must be an active staff user.")
 
     valid_decisions = {value for value, _ in WorkerRiskReview.Decision.choices}
 
@@ -47,7 +51,7 @@ def record_worker_risk_review(
 
     return WorkerRiskReview.objects.create(
         assessment=locked_assessment,
-        reviewer=reviewer,
+        reviewer=reviewer_record,
         decision=decision,
         notes=notes,
     )

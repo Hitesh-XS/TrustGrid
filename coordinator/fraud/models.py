@@ -129,5 +129,13 @@ class WorkerRiskReview(models.Model):
             ),
         ]
 
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            raise ValueError("Risk reviews are immutable.")
+        return super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        raise ValueError("Risk reviews are immutable.")
+
     def __str__(self):
         return f"Review of assessment {self.assessment_id}: {self.decision} by {self.reviewer_id}"

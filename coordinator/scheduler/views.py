@@ -30,6 +30,7 @@ class ResultSubmissionSerializer(serializers.Serializer):
 class WorkerLeaseView(APIView):
     authentication_classes = [WorkerAuthentication]
     permission_classes = [IsWorkerAuthenticated]
+    throttle_scope = "worker_lease"
 
     def post(self, request):
         leased = lease_next_task(request.user)
@@ -59,6 +60,7 @@ class WorkerLeaseView(APIView):
 class WorkerResultView(APIView):
     authentication_classes = [WorkerAuthentication]
     permission_classes = [IsWorkerAuthenticated]
+    throttle_scope = "worker_submit"
 
     def post(self, request, instance_id):
         serializer = ResultSubmissionSerializer(data=request.data)
@@ -75,6 +77,7 @@ class WorkerResultView(APIView):
             error_status = {
                 "not_found": status.HTTP_404_NOT_FOUND,
                 "wrong_worker": status.HTTP_403_FORBIDDEN,
+                "worker_inactive": status.HTTP_403_FORBIDDEN,
                 "already_submitted": status.HTTP_409_CONFLICT,
                 "expired": status.HTTP_410_GONE,
                 "invalid_nonce": status.HTTP_403_FORBIDDEN,
@@ -98,6 +101,7 @@ class WorkerResultView(APIView):
 class WorkerHeartbeatView(APIView):
     authentication_classes = [WorkerHeartbeatAuthentication]
     permission_classes = [IsWorkerAuthenticated]
+    throttle_scope = "worker_heartbeat"
 
     def post(self, request):
         now = timezone.now()

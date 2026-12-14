@@ -1,4 +1,5 @@
 import pytest
+from accounts.services import create_worker
 from django.utils import timezone
 from jobs.models import Job, Task
 from reputation.models import ReputationEvent, WorkerReputation
@@ -32,6 +33,7 @@ def reputation_execution(tg_owner, tg_worker):
         lease_expires_at=timezone.now(),
         result_payload={"value": 5},
     )
+
     TaskValidation.objects.create(
         task=task,
         status=TaskValidation.Status.ACCEPTED,
@@ -171,10 +173,11 @@ def test_another_worker_cannot_record_execution_outcome(
     reputation_execution,
     tg_owner,
 ):
-    from accounts.services import create_worker
-
     _, _, instance = reputation_execution
-    other_worker, _ = create_worker(tg_owner, "Unrelated Reputation Worker")
+    other_worker, _ = create_worker(
+        tg_owner,
+        "Unrelated Reputation Worker",
+    )
 
     with pytest.raises(ValueError, match="does not belong"):
         record_task_outcome(
@@ -201,3 +204,83 @@ def test_non_boolean_outcome_is_rejected(reputation_execution, accepted):
 
     assert WorkerReputation.objects.count() == 0
     assert ReputationEvent.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_modified_in_memory_validation_cannot_override_persisted_validation(
+    reputation_execution,
+):
+    worker, task, instance = reputation_execution
+
+    validation = TaskValidation.objects.get(task=task)
+    validation.status = TaskValidation.Status.DISPUTED
+    validation.agreeing_worker_ids = []
+    validation.dissenting_worker_ids = [str(worker.pk)]
+
+    reputation, created = record_task_outcome(
+        worker=worker,
+        task_instance=instance,
+        accepted=True,
+        validation=validation,
+    )
+
+    assert created is True
+    assert reputation.score == 101
+    assert reputation.accepted_tasks == 1
+    assert ReputationEvent.objects.filter(
+        task_instance=instance,
+        outcome=ReputationEvent.Outcome.ACCEPTED,
+    ).exists()
+
+
+@pytest.mark.django_db
+def test_stale_execution_object_cannot_override_persisted_status(
+    reputation_execution,
+):
+    worker, _, instance = reputation_execution
+
+    assert instance.status == TaskInstance.Status.VALID
+
+    TaskInstance.objects.filter(pk=instance.pk).update(
+        status=TaskInstance.Status.INVALID,
+    )
+
+    with pytest.raises(ValueError, match="requires a valid execution"):
+        record_task_outcome(
+            worker=worker,
+            task_instance=instance,
+            accepted=True,
+        )
+
+    assert WorkerReputation.objects.count() == 0
+    assert ReputationEvent.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_existing_event_for_another_worker_is_rejected(
+    reputation_execution,
+    tg_owner,
+):
+    worker, _, instance = reputation_execution
+
+    other_worker, _ = create_worker(
+        owner=tg_owner,
+        name="Incorrect Event Worker",
+    )
+
+    ReputationEvent.objects.create(
+        worker=other_worker,
+        task_instance=instance,
+        outcome=ReputationEvent.Outcome.ACCEPTED,
+        score_delta=1,
+    )
+
+    with pytest.raises(ValueError, match="wrong worker"):
+        record_task_outcome(
+            worker=worker,
+            task_instance=instance,
+            accepted=True,
+        )
+
+    assert WorkerReputation.objects.count() == 0
+    assert ReputationEvent.objects.count() == 1

@@ -121,3 +121,52 @@ def test_missing_authorization_returns_none():
     result = WorkerAuthentication().authenticate(request)
 
     assert result is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "authorization",
+    [
+        "Basic username:password",
+        "Bearer",
+        "Bearer ",
+        "Bearer invalid-key",
+        "Bearer tg_live_prefix.secret extra",
+    ],
+)
+def test_malformed_authorization_header_is_rejected(
+    authorization,
+):
+    request = APIRequestFactory().get(
+        "/",
+        HTTP_AUTHORIZATION=authorization,
+    )
+
+    with pytest.raises(AuthenticationFailed):
+        WorkerAuthentication().authenticate(request)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "status",
+    [
+        Worker.Status.OFFLINE,
+        Worker.Status.SUSPENDED,
+        Worker.Status.REVOKED,
+    ],
+)
+def test_ineligible_worker_status_cannot_authenticate(
+    worker_and_key,
+    status,
+):
+    worker, raw_key = worker_and_key
+    worker.status = status
+    worker.save(update_fields=["status"])
+
+    request = APIRequestFactory().get(
+        "/",
+        HTTP_AUTHORIZATION=f"Bearer {raw_key}",
+    )
+
+    with pytest.raises(AuthenticationFailed):
+        WorkerAuthentication().authenticate(request)

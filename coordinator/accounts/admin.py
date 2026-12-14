@@ -22,4 +22,4 @@ class WorkerAdmin(admin.ModelAdmin):
     )
     list_filter = ("status", "owner")
     search_fields = ("name", "owner__name", "api_key_prefix")
-    readonly_fields = ("api_key_prefix", "api_key_hash")
+    exclude = ("api_key_hash",)

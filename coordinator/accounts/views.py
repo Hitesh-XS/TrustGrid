@@ -20,6 +20,7 @@ class WorkerRegistrationView(APIView):
         BasicAuthentication,
     ]
     permission_classes = [IsAdminUser]
+    throttle_scope = "admin_register"
 
     def post(self, request):
         serializer = WorkerRegistrationSerializer(data=request.data)

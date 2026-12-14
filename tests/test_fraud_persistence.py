@@ -275,3 +275,108 @@ def test_persist_worker_risk_assessment_creates_baseline_history(tg_worker):
     assert assessment.is_anomaly is None
 
     assert WorkerRiskAssessment.objects.filter(worker=worker).count() == 1
+
+
+@pytest.mark.django_db
+def test_nonexistent_worker_is_rejected(
+    tg_worker,
+    baseline,
+    features,
+):
+    worker, _ = tg_worker
+    stale_worker = worker.__class__(pk=-1)
+
+    with pytest.raises(ValidationError, match="Worker does not exist"):
+        save_worker_risk_assessment(
+            worker=stale_worker,
+            baseline=baseline,
+            features=features,
+            sample_size=20,
+            model_version="baseline-v1",
+        )
+
+    assert WorkerRiskAssessment.objects.count() == 0
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "reasons",
+    [
+        ["Valid reason", 123],
+        ["Valid reason", None],
+        ["Valid reason", {"detail": "nested"}],
+    ],
+)
+def test_non_string_reasons_are_rejected(
+    tg_worker,
+    baseline,
+    features,
+    reasons,
+):
+    worker, _ = tg_worker
+
+    invalid_baseline = {**baseline, "reasons": reasons}
+
+    with pytest.raises(ValidationError, match="Every baseline reason"):
+        save_worker_risk_assessment(
+            worker=worker,
+            baseline=invalid_baseline,
+            features=features,
+            sample_size=20,
+            model_version="baseline-v1",
+        )
+
+    assert WorkerRiskAssessment.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_model_version_is_trimmed(
+    tg_worker,
+    baseline,
+    features,
+):
+    worker, _ = tg_worker
+
+    assessment = save_worker_risk_assessment(
+        worker=worker,
+        baseline=baseline,
+        features=features,
+        sample_size=20,
+        model_version="  baseline-v1  ",
+    )
+
+    assert assessment.model_version == "baseline-v1"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("field", ["confidence", "anomaly_score"])
+def test_oversized_numeric_values_are_rejected(
+    tg_worker,
+    baseline,
+    features,
+    field,
+):
+    worker, _ = tg_worker
+    oversized_integer = 10**10000
+
+    invalid_baseline = {
+        **baseline,
+        "confidence": oversized_integer,
+    }
+
+    anomaly = {
+        "anomaly_score": oversized_integer,
+        "is_anomaly": True,
+    }
+
+    with pytest.raises(ValidationError):
+        save_worker_risk_assessment(
+            worker=worker,
+            baseline=(invalid_baseline if field == "confidence" else baseline),
+            features=features,
+            sample_size=20,
+            model_version="baseline-v1",
+            anomaly=anomaly if field == "anomaly_score" else None,
+        )
+
+    assert WorkerRiskAssessment.objects.count() == 0

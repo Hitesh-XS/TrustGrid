@@ -163,3 +163,21 @@ def test_anomaly_detection_does_not_modify_input_reports():
     detect_cohort_anomalies(reports)
 
     assert repr(reports) == original
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [{}, [], "", False, 0],
+)
+def test_falsey_invalid_policy_is_rejected(policy):
+    with pytest.raises(ValueError, match="IsolationForestPolicy"):
+        detect_cohort_anomalies([], policy)
+
+
+def test_extremely_large_contamination_is_rejected():
+    policy = IsolationForestPolicy(
+        contamination=10**10000,
+    )
+
+    with pytest.raises(ValueError, match="contamination"):
+        detect_cohort_anomalies([], policy)
