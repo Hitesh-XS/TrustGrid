@@ -5,7 +5,6 @@ from django.db import migrations, models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
         ("accounts", "0003_alter_worker_status"),
         ("jobs", "0004_job_failed_task_count_job_terminal_task_count"),

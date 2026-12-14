@@ -112,5 +112,3 @@ def test_service_returns_number_of_workers_marked_offline(
         ).count()
         == 3
     )
-
-

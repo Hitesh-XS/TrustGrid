@@ -750,6 +750,8 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
     """Sample PostgreSQL activity and track distinct observed lock waits."""
     close_old_connections()
     observed_waits = {}
+    with connection.cursor() as cursor:
+        cursor.execute("SET statement_timeout = '1000ms'")
 
     try:
         while not stop_event.is_set():
