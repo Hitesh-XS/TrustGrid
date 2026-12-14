@@ -211,3 +211,52 @@ def test_feature_matrix_does_not_contain_missing_values():
     result = prepare_cohort_features(reports)
 
     assert np.isfinite(result["matrix"]).all()
+
+
+def test_excluded_worker_with_malformed_features_is_rejected():
+    report = make_report(1, execution_count=5)
+    report["features"]["invalid_rate"] = float("nan")
+
+    with pytest.raises(ValueError, match="invalid_rate"):
+        prepare_cohort_features([report])
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["golden_accuracy", "reputation_rejection_rate"],
+)
+def test_extremely_large_feature_rates_are_rejected(field):
+    report = make_report(1)
+    report["features"][field] = 10**10000
+
+    with pytest.raises(ValueError, match=field):
+        prepare_cohort_features([report])
+
+
+def test_inconsistent_reputation_rate_is_rejected():
+    report = make_report(
+        1,
+        accepted_outcomes=15,
+        rejected_outcomes=5,
+        reputation_rejection_rate=0.8,
+    )
+
+    with pytest.raises(ValueError, match="does not match"):
+        prepare_cohort_features([report])
+
+
+def test_valid_reputation_rate_with_small_sample_is_imputed():
+    reports = [
+        make_report(
+            1,
+            accepted_outcomes=1,
+            rejected_outcomes=1,
+            reputation_rejection_rate=0.5,
+        ),
+        make_report(2),
+    ]
+
+    result = prepare_cohort_features(reports)
+
+    assert result["matrix"][0, 2] == pytest.approx(0.25)
+    assert result["matrix"][0, 3] == 0
