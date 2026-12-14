@@ -213,9 +213,10 @@ else:
 # REST FRAMEWORK AND RATE LIMITING
 # --------------------------------------------------
 
+
 REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_CLASSES": [
-        "rest_framework.throttling.ScopedRateThrottle",
+        "accounts.throttling.TrustGridScopedRateThrottle",
     ],
     "DEFAULT_THROTTLE_RATES": {
         "worker_heartbeat": os.getenv("TRUSTGRID_RATE_WORKER_HEARTBEAT", "60/min"),
@@ -227,6 +228,7 @@ REST_FRAMEWORK = {
         "fraud_review": os.getenv("TRUSTGRID_RATE_FRAUD_REVIEW", "20/hour"),
     },
 }
+
 
 
 # --------------------------------------------------
