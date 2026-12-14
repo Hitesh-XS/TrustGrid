@@ -8,7 +8,6 @@ from django.core.exceptions import ImproperlyConfigured
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
-
 # --------------------------------------------------
 # SECURITY
 # --------------------------------------------------
@@ -16,9 +15,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 TRUSTGRID_ENV = os.getenv("TRUSTGRID_ENV", "development").strip().lower()
 
 if TRUSTGRID_ENV not in {"development", "production"}:
-    raise ImproperlyConfigured(
-        "TRUSTGRID_ENV must be development or production."
-    )
+    raise ImproperlyConfigured("TRUSTGRID_ENV must be development or production.")
 
 IS_PRODUCTION = TRUSTGRID_ENV == "production"
 
@@ -26,9 +23,7 @@ SECRET_KEY = os.getenv("TRUSTGRID_SECRET_KEY")
 
 if not SECRET_KEY:
     if IS_PRODUCTION:
-        raise ImproperlyConfigured(
-            "TRUSTGRID_SECRET_KEY must be configured in production."
-        )
+        raise ImproperlyConfigured("TRUSTGRID_SECRET_KEY must be configured in production.")
 
     SECRET_KEY = "dev-only-change-this-trustgrid-secret-key"
 
@@ -38,9 +33,7 @@ DEBUG = os.getenv(
 ).strip().lower() in {"1", "true", "yes"}
 
 if IS_PRODUCTION and DEBUG:
-    raise ImproperlyConfigured(
-        "TRUSTGRID_DEBUG must be false in production."
-    )
+    raise ImproperlyConfigured("TRUSTGRID_DEBUG must be false in production.")
 
 ALLOWED_HOSTS = [
     host.strip()
@@ -52,10 +45,7 @@ ALLOWED_HOSTS = [
 ]
 
 if IS_PRODUCTION and not ALLOWED_HOSTS:
-    raise ImproperlyConfigured(
-        "TRUSTGRID_ALLOWED_HOSTS must be configured in production."
-    )
-
+    raise ImproperlyConfigured("TRUSTGRID_ALLOWED_HOSTS must be configured in production.")
 
 
 # --------------------------------------------------
@@ -100,7 +90,6 @@ MIDDLEWARE = [
 ]
 
 
-
 # --------------------------------------------------
 # HTTPS AND COOKIE SECURITY
 # --------------------------------------------------
@@ -115,21 +104,17 @@ if IS_PRODUCTION:
     SECURE_REFERRER_POLICY = "same-origin"
     X_FRAME_OPTIONS = "DENY"
 
-    SECURE_HSTS_SECONDS = int(
-        os.getenv("TRUSTGRID_HSTS_SECONDS", "0")
-    )
+    SECURE_HSTS_SECONDS = int(os.getenv("TRUSTGRID_HSTS_SECONDS", "0"))
 
-    SECURE_HSTS_INCLUDE_SUBDOMAINS = (
-        os.getenv("TRUSTGRID_HSTS_INCLUDE_SUBDOMAINS", "false").lower()
-        in {"1", "true", "yes"}
-    )
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = os.getenv(
+        "TRUSTGRID_HSTS_INCLUDE_SUBDOMAINS", "false"
+    ).lower() in {"1", "true", "yes"}
 
     SECURE_HSTS_PRELOAD = False
 
     SECURE_PROXY_SSL_HEADER = (
         ("HTTP_X_FORWARDED_PROTO", "https")
-        if os.getenv("TRUSTGRID_TRUST_PROXY", "false").lower()
-        in {"1", "true", "yes"}
+        if os.getenv("TRUSTGRID_TRUST_PROXY", "false").lower() in {"1", "true", "yes"}
         else None
     )
 
@@ -178,9 +163,7 @@ TRUSTGRID_DB_PASSWORD = os.getenv("TRUSTGRID_DB_PASSWORD")
 
 if not TRUSTGRID_DB_PASSWORD:
     if IS_PRODUCTION:
-        raise ImproperlyConfigured(
-            "TRUSTGRID_DB_PASSWORD must be configured in production."
-        )
+        raise ImproperlyConfigured("TRUSTGRID_DB_PASSWORD must be configured in production.")
 
     TRUSTGRID_DB_PASSWORD = "trustgrid_dev_password"
 
@@ -195,7 +178,7 @@ DATABASES = {
             "TRUSTGRID_DB_USER",
             "trustgrid",
         ),
-"PASSWORD": TRUSTGRID_DB_PASSWORD,
+        "PASSWORD": TRUSTGRID_DB_PASSWORD,
         "HOST": os.getenv(
             "TRUSTGRID_DB_HOST",
             "127.0.0.1",

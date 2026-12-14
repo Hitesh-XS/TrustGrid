@@ -1,10 +1,10 @@
 import pytest
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
+from django.db import IntegrityError, transaction
 from fraud.models import WorkerRiskAssessment, WorkerRiskReview
 from fraud.persistence import save_worker_risk_assessment
 from fraud.reviews import record_worker_risk_review
-from django.db import IntegrityError, transaction
 
 
 @pytest.fixture
@@ -13,6 +13,8 @@ def reviewer(db):
     return User.objects.create_user(
         username="risk-reviewer",
         password="test-password",
+        is_staff=True,
+        is_active=True,
     )
 
 
@@ -304,3 +306,43 @@ def test_database_allows_new_immutable_reviews(assessment, reviewer):
         ).count()
         == 2
     )
+
+
+@pytest.mark.django_db
+def test_non_staff_user_cannot_record_risk_review(assessment, db):
+    User = get_user_model()
+    reviewer = User.objects.create_user(
+        username="non-staff-reviewer",
+        password="test-password",
+        is_staff=False,
+        is_active=True,
+    )
+
+    with pytest.raises(ValidationError, match="active staff"):
+        record_worker_risk_review(
+            assessment=assessment,
+            reviewer=reviewer,
+            decision=WorkerRiskReview.Decision.CONFIRMED,
+        )
+
+    assert WorkerRiskReview.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_inactive_staff_user_cannot_record_risk_review(assessment, db):
+    User = get_user_model()
+    reviewer = User.objects.create_user(
+        username="inactive-staff-reviewer",
+        password="test-password",
+        is_staff=True,
+        is_active=False,
+    )
+
+    with pytest.raises(ValidationError, match="active staff"):
+        record_worker_risk_review(
+            assessment=assessment,
+            reviewer=reviewer,
+            decision=WorkerRiskReview.Decision.CONFIRMED,
+        )
+
+    assert WorkerRiskReview.objects.count() == 0
