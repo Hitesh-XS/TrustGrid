@@ -1,4 +1,3 @@
-
 """Settings for the TrustGrid coordinator."""
 
 import os
@@ -228,7 +227,6 @@ REST_FRAMEWORK = {
         "fraud_review": os.getenv("TRUSTGRID_RATE_FRAUD_REVIEW", "20/hour"),
     },
 }
-
 
 
 # --------------------------------------------------

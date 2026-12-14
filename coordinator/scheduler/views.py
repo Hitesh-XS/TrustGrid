@@ -30,6 +30,7 @@ class ResultSubmissionSerializer(serializers.Serializer):
 class WorkerLeaseView(APIView):
     authentication_classes = [WorkerAuthentication]
     permission_classes = [IsWorkerAuthenticated]
+    throttle_scope = "worker_lease"
 
     def post(self, request):
         leased = lease_next_task(request.user)
@@ -59,6 +60,7 @@ class WorkerLeaseView(APIView):
 class WorkerResultView(APIView):
     authentication_classes = [WorkerAuthentication]
     permission_classes = [IsWorkerAuthenticated]
+    throttle_scope = "worker_submit"
 
     def post(self, request, instance_id):
         serializer = ResultSubmissionSerializer(data=request.data)
@@ -99,6 +101,7 @@ class WorkerResultView(APIView):
 class WorkerHeartbeatView(APIView):
     authentication_classes = [WorkerHeartbeatAuthentication]
     permission_classes = [IsWorkerAuthenticated]
+    throttle_scope = "worker_heartbeat"
 
     def post(self, request):
         now = timezone.now()
