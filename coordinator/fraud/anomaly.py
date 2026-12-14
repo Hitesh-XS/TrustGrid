@@ -8,6 +8,13 @@ from fraud.ml_features import prepare_cohort_features
 from fraud.policies import IsolationForestPolicy
 
 
+def _is_finite_number(value):
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
 def _validate_policy(policy):
     if not isinstance(policy, IsolationForestPolicy):
         raise ValueError("policy must be an IsolationForestPolicy.")
@@ -33,7 +40,7 @@ def _validate_policy(policy):
         if (
             isinstance(policy.contamination, bool)
             or not isinstance(policy.contamination, (int, float))
-            or not math.isfinite(policy.contamination)
+            or not _is_finite_number(policy.contamination)
             or not 0 < policy.contamination <= 0.5
         ):
             raise ValueError("contamination must be 'auto' or a number in (0, 0.5].")
@@ -61,7 +68,9 @@ def detect_cohort_anomalies(reports, policy=None):
 
     This function is read-only and does not persist model results.
     """
-    policy = policy or IsolationForestPolicy()
+    if policy is None:
+        policy = IsolationForestPolicy()
+
     _validate_policy(policy)
 
     cohort = prepare_cohort_features(
