@@ -38,6 +38,48 @@ from scheduler.services import (  # noqa: E402
 from validation.models import GoldenTaskAssignment, TaskValidation  # noqa: E402
 
 
+def normalize_sql(sql):
+    """Normalize SQL whitespace for grouping repeated statements."""
+    return " ".join(sql.split())
+
+
+def print_sql_summary(queries, title, limit=20):
+    """Print SQL statements grouped by normalized query text."""
+    grouped = {}
+
+    for query in queries:
+        sql = normalize_sql(query["sql"])
+        duration = float(query["time"])
+
+        if sql not in grouped:
+            grouped[sql] = {
+                "count": 0,
+                "total_time": 0.0,
+                "max_time": 0.0,
+            }
+
+        stats = grouped[sql]
+        stats["count"] += 1
+        stats["total_time"] += duration
+        stats["max_time"] = max(stats["max_time"], duration)
+
+    print(f"\n{title}")
+    print("-" * len(title))
+
+    ranked = sorted(
+        grouped.items(),
+        key=lambda item: item[1]["total_time"],
+        reverse=True,
+    )
+
+    for index, (sql, stats) in enumerate(ranked[:limit], start=1):
+        print(f"\n{index}. Calls: {stats['count']}")
+        print(f"   Total SQL time: {stats['total_time'] * 1000:.2f} ms")
+        print(f"   Average time:   {stats['total_time'] / stats['count'] * 1000:.2f} ms")
+        print(f"   Maximum time:   {stats['max_time'] * 1000:.2f} ms")
+        print(f"   SQL: {sql[:1200]}")
+
+
 def percentile(values, percentile_value):
     """Return a nearest-rank percentile."""
     ordered = sorted(values)
@@ -265,6 +307,10 @@ def profile_task_lease(*, owner, worker):
         reverse=True,
     )[:35]
 
+    print_sql_summary(
+        queries.captured_queries,
+        "Task leasing SQL grouped summary",
+    )
     print("\nTop 35 slowest SQL queries")
     print("--------------------------")
 
