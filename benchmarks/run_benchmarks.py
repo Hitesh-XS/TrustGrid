@@ -37,6 +37,7 @@ from scheduler.services import (  # noqa: E402
     lease_next_task,
     submit_task_result,
 )
+from validation.golden import assign_golden_task, register_golden_task  # noqa: E402
 from validation.models import GoldenTaskAssignment, TaskValidation  # noqa: E402
 
 
@@ -341,6 +342,251 @@ def profile_task_lease(*, owner, worker):
         print(query["sql"][:2000])
 
     print("\nBatch profiling completed successfully.")
+
+
+def profile_golden_task_lease(*, owner, worker):
+    """Profile golden-task leasing and explain its candidate query."""
+    batch_size = 20
+
+    job = create_job(
+        owner=owner,
+        name="Golden Task Lease Profile Job",
+        metadata={"benchmark": True, "query_profile": True, "golden": True},
+        task_payloads=[
+            {"task_type": "addition", "operation": "add", "values": [10, 20]}
+            for _ in range(batch_size)
+        ],
+        replication_factor=1,
+    )
+
+    tasks = list(job.tasks.order_by("sequence"))
+
+    for task in tasks:
+        golden_task = register_golden_task(
+            task=task,
+            reference_result={"value": 30},
+        )
+        assign_golden_task(
+            golden_task=golden_task,
+            worker=worker,
+        )
+
+    connection.queries_log.clear()
+
+    # Capture the first lease separately so EXPLAIN is excluded
+    # from the SQL timing summary.
+    with CaptureQueriesContext(connection) as first_queries:
+        first_lease = lease_next_task(worker)
+
+    if first_lease is None:
+        raise RuntimeError("Golden task profiling lease failed.")
+
+    leases = [first_lease]
+
+    candidate_queries = [
+        query["sql"]
+        for query in first_queries.captured_queries
+        if query["sql"].lstrip().startswith("DECLARE")
+        and "jobs_task" in query["sql"]
+        and "validation_goldentask" in query["sql"]
+        and "validation_goldentaskassignment" in query["sql"]
+    ]
+
+    if not candidate_queries:
+        raise RuntimeError("Golden candidate task SQL was not captured.")
+
+    candidate_sql = candidate_queries[0].split(" CURSOR FOR ", 1)[1]
+
+    with open(
+        "benchmark-golden-candidate-query.sql",
+        "w",
+        encoding="utf-8",
+    ) as query_file:
+        query_file.write(candidate_sql)
+        query_file.write(";\n")
+
+    # The first task is now leased. The remaining 19 tasks still
+    # have pending golden assignments and are eligible for selection.
+    print("\nGolden candidate query execution plan")
+    print("--------------------------------------")
+
+    with connection.cursor() as cursor:
+        cursor.execute("EXPLAIN (ANALYZE, BUFFERS, VERBOSE) " + candidate_sql)
+        execution_plan = cursor.fetchall()
+
+    for row in execution_plan:
+        print(row[0])
+
+    # Capture the remaining 19 successful leases.
+    with CaptureQueriesContext(connection) as remaining_queries:
+        for _ in range(batch_size - 1):
+            lease = lease_next_task(worker)
+
+            if lease is None:
+                raise RuntimeError("Golden task profiling lease failed.")
+
+            leases.append(lease)
+
+    captured_queries = [
+        *first_queries.captured_queries,
+        *remaining_queries.captured_queries,
+    ]
+
+    # Complete and validate all 20 golden tasks.
+    for instance, nonce in leases:
+        submitted_instance, error_code = submit_task_result(
+            worker=worker,
+            instance_id=instance.id,
+            nonce=nonce,
+            result={"value": 30},
+        )
+
+        if error_code is not None:
+            raise RuntimeError(f"Golden profiling submission failed: {error_code}")
+
+        if submitted_instance.status != TaskInstance.Status.VALID:
+            raise RuntimeError("Golden profiling task was not validated.")
+
+    print("\nGolden-task leasing SQL profile")
+    print("--------------------------------")
+    print(f"Golden tasks registered: {len(tasks)}")
+
+    assignment_count = GoldenTaskAssignment.objects.filter(
+        golden_task__task__job=job,
+    ).count()
+
+    print(f"Golden assignments:      {assignment_count}")
+    print(f"Successful leases:       {len(leases)}")
+    print(f"Captured SQL queries:    {len(captured_queries)}")
+
+    total_sql_time = sum(float(query["time"]) for query in captured_queries)
+    print(f"Total SQL time:          {total_sql_time * 1000:.2f} ms")
+
+    print_sql_summary(
+        captured_queries,
+        "Golden-task leasing SQL grouped summary",
+    )
+
+    print("\nSaved candidate SQL to benchmark-golden-candidate-query.sql.")
+
+
+
+def profile_golden_task_scale(*, owner, worker):
+    """Explain golden-task candidate selection with 1,000 assignments."""
+    batch_size = 1000
+
+    job = create_job(
+        owner=owner,
+        name="Golden Task Scale Profile Job",
+        metadata={
+            "benchmark": True,
+            "query_profile": True,
+            "golden": True,
+            "scale": batch_size,
+        },
+        task_payloads=[
+            {
+                "task_type": "addition",
+                "operation": "add",
+                "values": [10, 20],
+            }
+            for _ in range(batch_size)
+        ],
+        replication_factor=1,
+    )
+
+    tasks = job.tasks.order_by("sequence").iterator(chunk_size=200)
+
+    for task in tasks:
+        golden_task = register_golden_task(
+            task=task,
+            reference_result={"value": 30},
+        )
+        assign_golden_task(
+            golden_task=golden_task,
+            worker=worker,
+        )
+
+    print("\nLarge golden-task candidate query execution plan")
+    print("------------------------------------------------")
+
+    # Lease one task so the plan measures the remaining eligible tasks.
+    lease = lease_next_task(worker)
+
+    if lease is None:
+        raise RuntimeError("Could not lease a large golden profiling task.")
+
+    candidate_queries = [
+        query["sql"]
+        for query in connection.queries
+        if query["sql"].lstrip().startswith("DECLARE")
+        and "jobs_task" in query["sql"]
+        and "validation_goldentask" in query["sql"]
+        and "validation_goldentaskassignment" in query["sql"]
+    ]
+
+    if not candidate_queries:
+        raise RuntimeError(
+            "Large golden candidate task SQL was not captured."
+        )
+
+    candidate_sql = candidate_queries[-1].split(" CURSOR FOR ", 1)[1]
+
+    with open(
+        "benchmark-golden-scale-candidate-query.sql",
+        "w",
+        encoding="utf-8",
+    ) as query_file:
+        query_file.write(candidate_sql)
+        query_file.write(";\n")
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "EXPLAIN (ANALYZE, BUFFERS, VERBOSE) " + candidate_sql
+        )
+        execution_plan = cursor.fetchall()
+
+    for row in execution_plan:
+        print(row[0])
+
+    instance, nonce = lease
+
+    submitted_instance, error_code = submit_task_result(
+        worker=worker,
+        instance_id=instance.id,
+        nonce=nonce,
+        result={"value": 30},
+    )
+
+    if error_code is not None:
+        raise RuntimeError(
+            f"Large golden profiling submission failed: {error_code}"
+        )
+
+    if submitted_instance.status != TaskInstance.Status.VALID:
+        raise RuntimeError(
+            "Large golden profiling task was not validated."
+        )
+
+    assignment_count = GoldenTaskAssignment.objects.filter(
+        golden_task__task__job=job,
+    ).count()
+
+    remaining_count = job.tasks.filter(
+        status__in=[Task.Status.PENDING, Task.Status.ACTIVE],
+    ).count()
+
+    print("\nLarge golden-task profile summary")
+    print("---------------------------------")
+    print(f"Golden tasks registered: {batch_size}")
+    print(f"Golden assignments:      {assignment_count}")
+    print(f"Remaining eligible tasks: {remaining_count}")
+    print("Successful leases:       1")
+    print("Validated submissions:   1")
+    print(
+        "\nSaved candidate SQL to "
+        "benchmark-golden-scale-candidate-query.sql."
+    )
 
 
 def profile_result_submission(*, owner, worker):
@@ -1114,6 +1360,11 @@ def main():
         )
 
         profile_task_lease(
+            owner=scheduler_owner,
+            worker=worker,
+        )
+
+        profile_golden_task_lease(
             owner=scheduler_owner,
             worker=worker,
         )
