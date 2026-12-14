@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import re
 import statistics
 import sys
 import time
@@ -22,6 +23,7 @@ import django  # noqa: E402
 
 django.setup()
 
+
 from accounts.models import Owner, Worker  # noqa: E402
 from accounts.services import create_worker  # noqa: E402
 from django.db import close_old_connections, connection  # noqa: E402
@@ -39,7 +41,19 @@ from validation.models import GoldenTaskAssignment, TaskValidation  # noqa: E402
 
 
 def normalize_sql(sql):
-    """Normalize SQL whitespace for grouping repeated statements."""
+    """Normalize SQL whitespace and literal values for fingerprinting."""
+    sql = re.sub(
+        r'(\bDECLARE\s+)"[^"]+"',
+        r'\1"?"',
+        sql,
+        flags=re.IGNORECASE,
+    )
+    sql = re.sub(r"'(?:''|[^'])*'", "?", sql)
+    sql = re.sub(
+        r"(?<![\w.])[-+]?\d+(?:\.\d+)?(?![\w.])",
+        "?",
+        sql,
+    )
     return " ".join(sql.split())
 
 
@@ -238,24 +252,29 @@ def run_scheduler_benchmark(*, tasks_per_job, owner, worker):
 
 
 def profile_task_lease(*, owner, worker):
-    """Profile SQL queries for one successful task lease."""
+    """Profile SQL queries across a batch of successful task leases."""
+    batch_size = 20
+
     create_job(
         owner=owner,
         name="Lease Query Profile Job",
         metadata={"benchmark": True, "query_profile": True},
-        task_payloads=[{"operation": "add", "values": [10, 20]}],
+        task_payloads=[{"operation": "add", "values": [10, 20]} for _ in range(batch_size)],
         replication_factor=1,
     )
+
+    leases = []
 
     connection.queries_log.clear()
 
     with CaptureQueriesContext(connection) as queries:
-        lease = lease_next_task(worker)
+        for _ in range(batch_size):
+            lease = lease_next_task(worker)
 
-    if lease is None:
-        raise RuntimeError("Query profiling lease failed.")
+            if lease is None:
+                raise RuntimeError("Query profiling lease failed.")
 
-    instance, nonce = lease
+            leases.append(lease)
 
     candidate_queries = [
         query["sql"]
@@ -281,25 +300,32 @@ def profile_task_lease(*, owner, worker):
 
     print("\nSaved complete candidate query to benchmark-candidate-query.sql.")
 
-    submitted_instance, error_code = submit_task_result(
-        worker=worker,
-        instance_id=instance.id,
-        nonce=nonce,
-        result={"value": 30},
-    )
+    for instance, nonce in leases:
+        submitted_instance, error_code = submit_task_result(
+            worker=worker,
+            instance_id=instance.id,
+            nonce=nonce,
+            result={"value": 30},
+        )
 
-    if error_code is not None:
-        raise RuntimeError(f"Could not complete profiling task: {error_code}")
+        if error_code is not None:
+            raise RuntimeError(f"Could not complete profiling task: {error_code}")
 
-    if submitted_instance.status != TaskInstance.Status.VALID:
-        raise RuntimeError("Profiling task was not validated.")
+        if submitted_instance.status != TaskInstance.Status.VALID:
+            raise RuntimeError("Profiling task was not validated.")
 
     durations = [float(query["time"]) for query in queries.captured_queries]
 
     print("\nTask leasing SQL profile")
     print("------------------------")
-    print(f"Total SQL queries: {len(queries)}")
+    print(f"Successful leases: {len(leases)}")
+    print(f"Total SQL queries: {len(queries.captured_queries)}")
     print(f"Total SQL time:    {sum(durations) * 1000:.2f} ms")
+
+    print_sql_summary(
+        queries.captured_queries,
+        "Task leasing SQL grouped summary",
+    )
 
     slowest_queries = sorted(
         queries.captured_queries,
@@ -307,18 +333,14 @@ def profile_task_lease(*, owner, worker):
         reverse=True,
     )[:35]
 
-    print_sql_summary(
-        queries.captured_queries,
-        "Task leasing SQL grouped summary",
-    )
     print("\nTop 35 slowest SQL queries")
     print("--------------------------")
 
     for index, query in enumerate(slowest_queries, start=1):
         print(f"\n{index}. {float(query['time']) * 1000:.2f} ms")
-        print(query["sql"])
+        print(query["sql"][:2000])
 
-    print("\nProfiling task completed successfully.")
+    print("\nBatch profiling completed successfully.")
 
 
 def profile_result_submission(*, owner, worker):
