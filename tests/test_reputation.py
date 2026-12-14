@@ -1,4 +1,5 @@
 import pytest
+from accounts.services import create_worker
 from django.utils import timezone
 from jobs.models import Job, Task
 from reputation.models import ReputationEvent, WorkerReputation
@@ -32,6 +33,7 @@ def reputation_execution(tg_owner, tg_worker):
         lease_expires_at=timezone.now(),
         result_payload={"value": 5},
     )
+
     TaskValidation.objects.create(
         task=task,
         status=TaskValidation.Status.ACCEPTED,
@@ -171,10 +173,11 @@ def test_another_worker_cannot_record_execution_outcome(
     reputation_execution,
     tg_owner,
 ):
-    from accounts.services import create_worker
-
     _, _, instance = reputation_execution
-    other_worker, _ = create_worker(tg_owner, "Unrelated Reputation Worker")
+    other_worker, _ = create_worker(
+        tg_owner,
+        "Unrelated Reputation Worker",
+    )
 
     with pytest.raises(ValueError, match="does not belong"):
         record_task_outcome(
@@ -236,10 +239,8 @@ def test_stale_execution_object_cannot_override_persisted_status(
 ):
     worker, _, instance = reputation_execution
 
-    # The in-memory object still says VALID.
     assert instance.status == TaskInstance.Status.VALID
 
-    # Change the actual database record.
     TaskInstance.objects.filter(pk=instance.pk).update(
         status=TaskInstance.Status.INVALID,
     )
