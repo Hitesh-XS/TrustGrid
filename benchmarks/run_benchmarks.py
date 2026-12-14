@@ -470,7 +470,6 @@ def profile_golden_task_lease(*, owner, worker):
     print("\nSaved candidate SQL to benchmark-golden-candidate-query.sql.")
 
 
-
 def profile_golden_task_scale(*, owner, worker):
     """Explain golden-task candidate selection with 1,000 assignments."""
     batch_size = 1000
@@ -526,9 +525,7 @@ def profile_golden_task_scale(*, owner, worker):
     ]
 
     if not candidate_queries:
-        raise RuntimeError(
-            "Large golden candidate task SQL was not captured."
-        )
+        raise RuntimeError("Large golden candidate task SQL was not captured.")
 
     candidate_sql = candidate_queries[-1].split(" CURSOR FOR ", 1)[1]
 
@@ -541,9 +538,7 @@ def profile_golden_task_scale(*, owner, worker):
         query_file.write(";\n")
 
     with connection.cursor() as cursor:
-        cursor.execute(
-            "EXPLAIN (ANALYZE, BUFFERS, VERBOSE) " + candidate_sql
-        )
+        cursor.execute("EXPLAIN (ANALYZE, BUFFERS, VERBOSE) " + candidate_sql)
         execution_plan = cursor.fetchall()
 
     for row in execution_plan:
@@ -559,21 +554,24 @@ def profile_golden_task_scale(*, owner, worker):
     )
 
     if error_code is not None:
-        raise RuntimeError(
-            f"Large golden profiling submission failed: {error_code}"
-        )
+        raise RuntimeError(f"Large golden profiling submission failed: {error_code}")
 
     if submitted_instance.status != TaskInstance.Status.VALID:
-        raise RuntimeError(
-            "Large golden profiling task was not validated."
-        )
+        raise RuntimeError("Large golden profiling task was not validated.")
+
+    GoldenTaskAssignment.objects.filter(
+        golden_task__task__job=job,
+        status=GoldenTaskAssignment.Status.PENDING,
+    ).update(
+        status=GoldenTaskAssignment.Status.EXPIRED,
+    )
 
     assignment_count = GoldenTaskAssignment.objects.filter(
         golden_task__task__job=job,
     ).count()
 
     remaining_count = job.tasks.filter(
-        status__in=[Task.Status.PENDING, Task.Status.ACTIVE],
+        status__in=["pending", "active"],
     ).count()
 
     print("\nLarge golden-task profile summary")
@@ -583,10 +581,7 @@ def profile_golden_task_scale(*, owner, worker):
     print(f"Remaining eligible tasks: {remaining_count}")
     print("Successful leases:       1")
     print("Validated submissions:   1")
-    print(
-        "\nSaved candidate SQL to "
-        "benchmark-golden-scale-candidate-query.sql."
-    )
+    print("\nSaved candidate SQL to benchmark-golden-scale-candidate-query.sql.")
 
 
 def profile_result_submission(*, owner, worker):
@@ -1365,6 +1360,11 @@ def main():
         )
 
         profile_golden_task_lease(
+            owner=scheduler_owner,
+            worker=worker,
+        )
+
+        profile_golden_task_scale(
             owner=scheduler_owner,
             worker=worker,
         )
