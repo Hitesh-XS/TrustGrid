@@ -1,4 +1,4 @@
-
+﻿
 # TrustGrid
 
 TrustGrid is an untrusted distributed-computing coordination platform.
@@ -249,6 +249,7 @@ See [docs/performance.md](docs/performance.md).
 | [Invariants](docs/invariants.md) | Correctness and lifecycle requirements |
 | [Threat model](docs/threat-model.md) | Adversaries, defenses, and limitations |
 | [Performance](docs/performance.md) | Benchmark methodology and observations |
+| [Backup and recovery](docs/backup-recovery.md) | PostgreSQL backup, verification, and restore testing |
 
 ## Development roadmap
 
@@ -288,3 +289,4 @@ The following are future extensions rather than claimed completed features:
 - Production deployment still requires operational security, monitoring, backup, and recovery procedures.
 
 TrustGrid is an actively developed distributed-computing project.
+

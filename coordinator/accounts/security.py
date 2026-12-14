@@ -47,4 +47,7 @@ def extract_key_prefix(raw_key: str) -> str | None:
     if len(prefix) != 12 or not secret:
         return None
 
+    if any(char not in "0123456789abcdef" for char in prefix):
+        return None
+
     return prefix

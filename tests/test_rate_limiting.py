@@ -188,3 +188,75 @@ def test_fraud_read_and_review_have_separate_limits(
     assert second_review.status_code == 429
 
     assert WorkerRiskReview.objects.filter(assessment=assessment).count() == 1
+
+
+@pytest.mark.django_db
+def test_worker_heartbeat_limit_returns_429(tg_worker_client):
+    with isolated_throttles({"worker_heartbeat": "1/min"}):
+        first = tg_worker_client.post("/api/worker/heartbeat/")
+        second = tg_worker_client.post("/api/worker/heartbeat/")
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+
+
+@pytest.mark.django_db
+def test_worker_submit_limit_returns_429(tg_worker_client, tg_owner):
+    from jobs.models import Job, Task
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Rate Limited Submission Job",
+        task_count=1,
+    )
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"operation": "add", "values": [10, 20]},
+    )
+
+    lease = tg_worker_client.post("/api/worker/tasks/lease/")
+    assert lease.status_code == 200
+
+    url = f"/api/worker/tasks/{lease.data['instance_id']}/submit/"
+    payload = {
+        "nonce": lease.data["nonce"],
+        "result": {"value": 30},
+    }
+
+    with isolated_throttles({"worker_submit": "1/min"}):
+        first = tg_worker_client.post(url, payload, format="json")
+        second = tg_worker_client.post(url, payload, format="json")
+
+    assert first.status_code == 200
+    assert second.status_code == 429
+    task.refresh_from_db()
+    assert task.status == Task.Status.COMPLETE
+
+
+@pytest.mark.django_db
+def test_admin_job_creation_limit_returns_429(tg_admin_client, tg_owner):
+    payload = {
+        "owner_id": tg_owner.pk,
+        "name": "Rate Limited Job",
+        "tasks": [{"number": 1}],
+    }
+
+    with isolated_throttles({"admin_job_create": "1/min"}):
+        first = tg_admin_client.post(
+            "/api/jobs/",
+            payload,
+            format="json",
+        )
+        second = tg_admin_client.post(
+            "/api/jobs/",
+            payload,
+            format="json",
+        )
+
+    assert first.status_code == 201
+    assert second.status_code == 429
+
+    from jobs.models import Job
+
+    assert Job.objects.filter(name="Rate Limited Job").count() == 1
