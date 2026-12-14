@@ -438,7 +438,7 @@ def profile_replicated_submission(*, owner, worker):
 
 
 def monitor_database_activity(stop_event, metrics, interval=0.01):
-    """Sample PostgreSQL activity and aggregate observed lock blockers."""
+    """Sample PostgreSQL activity and track distinct observed lock waits."""
     close_old_connections()
     observed_waits = {}
 
@@ -450,9 +450,7 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
                         """
                         SELECT
                             COUNT(*),
-                            COUNT(*) FILTER (
-                                WHERE state = 'active'
-                            ),
+                            COUNT(*) FILTER (WHERE state = 'active'),
                             COUNT(*) FILTER (
                                 WHERE wait_event_type = 'Lock'
                             )
@@ -487,38 +485,55 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
                             waiting_lock.transactionid,
                             blocker_lock.mode,
                             blocker_lock.granted,
-                            blocker_lock.transactionid
+                            blocker_lock.transactionid,
+                            jsonb_build_array(
+                                waiting_lock.database,
+                                waiting_lock.relation,
+                                waiting_lock.page,
+                                waiting_lock.tuple,
+                                waiting_lock.virtualxid,
+                                waiting_lock.transactionid,
+                                waiting_lock.classid,
+                                waiting_lock.objid,
+                                waiting_lock.objsubid
+                            )::text
                         FROM pg_stat_activity AS waiting
                         CROSS JOIN LATERAL
                             unnest(pg_blocking_pids(waiting.pid))
                             AS blocked_by(pid)
                         LEFT JOIN pg_stat_activity AS blocker
                             ON blocker.pid = blocked_by.pid
-                        LEFT JOIN pg_locks AS waiting_lock
+                        JOIN pg_locks AS waiting_lock
                             ON waiting_lock.pid = waiting.pid
                            AND waiting_lock.granted = FALSE
-                        LEFT JOIN pg_locks AS blocker_lock
-                            ON blocker_lock.pid = blocker.pid
-                           AND blocker_lock.granted = TRUE
-                           AND blocker_lock.locktype = waiting_lock.locktype
-                           AND blocker_lock.database
-                               IS NOT DISTINCT FROM waiting_lock.database
-                           AND blocker_lock.relation
-                               IS NOT DISTINCT FROM waiting_lock.relation
-                           AND blocker_lock.page
-                               IS NOT DISTINCT FROM waiting_lock.page
-                           AND blocker_lock.tuple
-                               IS NOT DISTINCT FROM waiting_lock.tuple
-                           AND blocker_lock.virtualxid
-                               IS NOT DISTINCT FROM waiting_lock.virtualxid
-                           AND blocker_lock.transactionid
-                               IS NOT DISTINCT FROM waiting_lock.transactionid
-                           AND blocker_lock.classid
-                               IS NOT DISTINCT FROM waiting_lock.classid
-                           AND blocker_lock.objid
-                               IS NOT DISTINCT FROM waiting_lock.objid
-                           AND blocker_lock.objsubid
-                               IS NOT DISTINCT FROM waiting_lock.objsubid
+                        LEFT JOIN LATERAL (
+                            SELECT
+                                candidate.mode,
+                                candidate.granted,
+                                candidate.transactionid
+                            FROM pg_locks AS candidate
+                            WHERE candidate.pid = blocker.pid
+                              AND candidate.locktype = waiting_lock.locktype
+                              AND candidate.database
+                                  IS NOT DISTINCT FROM waiting_lock.database
+                              AND candidate.relation
+                                  IS NOT DISTINCT FROM waiting_lock.relation
+                              AND candidate.page
+                                  IS NOT DISTINCT FROM waiting_lock.page
+                              AND candidate.tuple
+                                  IS NOT DISTINCT FROM waiting_lock.tuple
+                              AND candidate.virtualxid
+                                  IS NOT DISTINCT FROM waiting_lock.virtualxid
+                              AND candidate.transactionid
+                                  IS NOT DISTINCT FROM waiting_lock.transactionid
+                              AND candidate.classid
+                                  IS NOT DISTINCT FROM waiting_lock.classid
+                              AND candidate.objid
+                                  IS NOT DISTINCT FROM waiting_lock.objid
+                              AND candidate.objsubid
+                                  IS NOT DISTINCT FROM waiting_lock.objsubid
+                            LIMIT 1
+                        ) AS blocker_lock ON TRUE
                         WHERE waiting.datname = current_database()
                           AND waiting.pid != pg_backend_pid()
                           AND waiting.wait_event_type = 'Lock'
@@ -531,18 +546,9 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
 
                 with metrics["lock"]:
                     metrics["samples"] += 1
-                    metrics["max_connections"] = max(
-                        metrics["max_connections"],
-                        total,
-                    )
-                    metrics["max_active"] = max(
-                        metrics["max_active"],
-                        active,
-                    )
-                    metrics["max_lock_waiting"] = max(
-                        metrics["max_lock_waiting"],
-                        lock_waiting,
-                    )
+                    metrics["max_connections"] = max(metrics["max_connections"], total)
+                    metrics["max_active"] = max(metrics["max_active"], active)
+                    metrics["max_lock_waiting"] = max(metrics["max_lock_waiting"], lock_waiting)
 
                     current_waits = set()
 
@@ -565,28 +571,37 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
                             blocker_mode,
                             blocker_granted,
                             blocker_transactionid,
+                            lock_identity,
                         ) = detail
 
                         wait_key = (
                             pid,
                             blocker_pid,
                             lock_type,
-                            relation,
-                            waiting_transactionid,
-                            blocker_transactionid,
+                            lock_identity,
                         )
                         current_waits.add(wait_key)
 
                         if wait_key not in observed_waits:
                             observed_waits[wait_key] = {
                                 "started": now,
+                                "last_seen": now,
                                 "samples": 0,
                             }
+                            metrics["lock_wait_episodes"] += 1
 
-                        observed_waits[wait_key]["samples"] += 1
-                        observed_duration = now - observed_waits[wait_key]["started"]
+                        episode = observed_waits[wait_key]
+                        episode["last_seen"] = now
+                        episode["samples"] += 1
+
+                        observed_duration = episode["last_seen"] - episode["started"]
+                        observed_duration_ms = observed_duration * 1000
 
                         metrics["lock_observations"] += 1
+                        metrics["max_observed_wait_ms"] = max(
+                            metrics["max_observed_wait_ms"],
+                            observed_duration_ms,
+                        )
 
                         key = (
                             waiting_query[:300],
@@ -602,23 +617,23 @@ def monitor_database_activity(stop_event, metrics, interval=0.01):
                         if key not in summary:
                             summary[key] = {
                                 "count": 0,
+                                "samples": 0,
                                 "max_observed_wait_ms": 0.0,
                             }
 
-                        summary[key]["count"] += 1
+                        summary[key]["samples"] += 1
                         summary[key]["max_observed_wait_ms"] = max(
                             summary[key]["max_observed_wait_ms"],
-                            observed_duration * 1000,
+                            observed_duration_ms,
                         )
 
-                        metrics["max_observed_wait_ms"] = max(
-                            metrics["max_observed_wait_ms"],
-                            observed_duration * 1000,
-                        )
+                        if episode["samples"] == 1:
+                            summary[key]["count"] += 1
 
                         if len(metrics["lock_details"]) < 30:
-                            if detail not in metrics["lock_details"]:
-                                metrics["lock_details"].append(detail)
+                            example = detail[:17]
+                            if example not in metrics["lock_details"]:
+                                metrics["lock_details"].append(example)
 
                     for wait_key in list(observed_waits):
                         if wait_key not in current_waits:
@@ -767,6 +782,7 @@ def run_concurrent_scheduler_benchmark(
         "max_active": 0,
         "max_lock_waiting": 0,
         "lock_observations": 0,
+        "lock_wait_episodes": 0,
         "max_observed_wait_ms": 0.0,
         "blocker_summary": {},
         "errors": [],
@@ -862,8 +878,9 @@ def run_concurrent_scheduler_benchmark(
 
     print("\nLock contention summary")
     print("-----------------------")
-    print(f"Total lock-wait observations: {monitor_metrics['lock_observations']}")
-    print(f"Longest continuously observed wait: {monitor_metrics['max_observed_wait_ms']:.2f} ms")
+    print(f"Unique observed wait episodes: {monitor_metrics['lock_wait_episodes']}")
+    print(f"Total lock-wait observations:  {monitor_metrics['lock_observations']}")
+    print(f"Longest observed wait:         {monitor_metrics['max_observed_wait_ms']:.2f} ms")
 
     blockers = sorted(
         monitor_metrics["blocker_summary"].items(),
@@ -881,7 +898,8 @@ def run_concurrent_scheduler_benchmark(
             blocker_mode,
         ) = queries
 
-        print(f"\n{index}. Observations: {stats['count']}")
+        print(f"\n{index}. Wait episodes: {stats['count']}")
+        print(f"Repeated samples: {stats['samples']}")
         print(f"Longest observed wait: {stats['max_observed_wait_ms']:.2f} ms")
         print(f"Waiting query: {waiting_query[:2000]}")
         print(f"Blocking query: {(blocker_query or '')[:2000]}")
