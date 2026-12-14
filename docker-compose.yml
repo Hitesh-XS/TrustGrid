@@ -1,3 +1,4 @@
+
 services:
   db:
     image: postgres:16-alpine
@@ -25,5 +26,25 @@ services:
       timeout: 5s
       retries: 10
 
+  redis:
+    image: redis:7-alpine
+    container_name: trustgrid-redis
+    restart: unless-stopped
+
+    ports:
+      - "16379:6379"
+
+    volumes:
+      - trustgrid_redis_data:/data
+
+    command: redis-server --appendonly yes
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
 volumes:
   trustgrid_postgres_data:
+  trustgrid_redis_data:

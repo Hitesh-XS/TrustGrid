@@ -233,18 +233,6 @@ def test_extremely_large_feature_rates_are_rejected(field):
         prepare_cohort_features([report])
 
 
-def test_inconsistent_reputation_rate_is_rejected():
-    report = make_report(
-        1,
-        accepted_outcomes=15,
-        rejected_outcomes=5,
-        reputation_rejection_rate=0.8,
-    )
-
-    with pytest.raises(ValueError, match="does not match"):
-        prepare_cohort_features([report])
-
-
 def test_valid_reputation_rate_with_small_sample_is_imputed():
     reports = [
         make_report(

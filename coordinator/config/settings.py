@@ -1,3 +1,4 @@
+
 """Settings for the TrustGrid coordinator."""
 
 import os
@@ -53,16 +54,13 @@ if IS_PRODUCTION and not ALLOWED_HOSTS:
 # --------------------------------------------------
 
 INSTALLED_APPS = [
-    # Django built-in apps
     "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
-    # Django REST Framework
     "rest_framework",
-    # TrustGrid applications
     "accounts.apps.AccountsConfig",
     "jobs.apps.JobsConfig",
     "scheduler.apps.SchedulerConfig",
@@ -170,25 +168,64 @@ if not TRUSTGRID_DB_PASSWORD:
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
-        "NAME": os.getenv(
-            "TRUSTGRID_DB_NAME",
-            "trustgrid",
-        ),
-        "USER": os.getenv(
-            "TRUSTGRID_DB_USER",
-            "trustgrid",
-        ),
+        "NAME": os.getenv("TRUSTGRID_DB_NAME", "trustgrid"),
+        "USER": os.getenv("TRUSTGRID_DB_USER", "trustgrid"),
         "PASSWORD": TRUSTGRID_DB_PASSWORD,
-        "HOST": os.getenv(
-            "TRUSTGRID_DB_HOST",
-            "127.0.0.1",
-        ),
-        "PORT": os.getenv(
-            "TRUSTGRID_DB_PORT",
-            "15432",
-        ),
+        "HOST": os.getenv("TRUSTGRID_DB_HOST", "127.0.0.1"),
+        "PORT": os.getenv("TRUSTGRID_DB_PORT", "15432"),
         "CONN_MAX_AGE": 0,
     }
+}
+
+
+# --------------------------------------------------
+# CACHE CONFIGURATION
+# --------------------------------------------------
+
+TRUSTGRID_CACHE_URL = os.getenv("TRUSTGRID_CACHE_URL", "").strip()
+
+if IS_PRODUCTION and not TRUSTGRID_CACHE_URL:
+    raise ImproperlyConfigured(
+        "TRUSTGRID_CACHE_URL must point to a shared Redis instance in production."
+    )
+
+if TRUSTGRID_CACHE_URL:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.redis.RedisCache",
+            "LOCATION": TRUSTGRID_CACHE_URL,
+            "KEY_PREFIX": "trustgrid",
+            "TIMEOUT": 300,
+        }
+    }
+else:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "trustgrid-development-cache",
+            "KEY_PREFIX": "trustgrid",
+            "TIMEOUT": 300,
+        }
+    }
+
+
+# --------------------------------------------------
+# REST FRAMEWORK AND RATE LIMITING
+# --------------------------------------------------
+
+REST_FRAMEWORK = {
+    "DEFAULT_THROTTLE_CLASSES": [
+        "rest_framework.throttling.ScopedRateThrottle",
+    ],
+    "DEFAULT_THROTTLE_RATES": {
+        "worker_heartbeat": os.getenv("TRUSTGRID_RATE_WORKER_HEARTBEAT", "60/min"),
+        "worker_lease": os.getenv("TRUSTGRID_RATE_WORKER_LEASE", "30/min"),
+        "worker_submit": os.getenv("TRUSTGRID_RATE_WORKER_SUBMIT", "60/min"),
+        "admin_register": os.getenv("TRUSTGRID_RATE_ADMIN_REGISTER", "10/hour"),
+        "admin_job_create": os.getenv("TRUSTGRID_RATE_ADMIN_JOB_CREATE", "30/hour"),
+        "fraud_read": os.getenv("TRUSTGRID_RATE_FRAUD_READ", "60/min"),
+        "fraud_review": os.getenv("TRUSTGRID_RATE_FRAUD_REVIEW", "20/hour"),
+    },
 }
 
 
@@ -237,6 +274,11 @@ STATIC_URL = "static/"
 # --------------------------------------------------
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+
+# --------------------------------------------------
+# TRUSTGRID SETTINGS
+# --------------------------------------------------
 
 TRUSTGRID_LEASE_SECONDS = 60
 

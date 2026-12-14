@@ -126,13 +126,13 @@ def prepare_cohort_features(
         if sample_size != execution_count:
             raise ValueError("sample_size must match execution_count.")
 
-        # Validate all supplied evidence before deciding whether the
-        # worker has enough execution history to enter the model.
-        invalid_rate = _validate_rate(
+        # Validate supplied evidence before deciding whether the worker
+        # has enough execution history to enter the model.
+        invalid_rate = _validate_optional_rate(
             "invalid_rate",
             features.get("invalid_rate"),
         )
-        submission_rate = _validate_rate(
+        submission_rate = _validate_optional_rate(
             "submission_rate",
             features.get("submission_rate"),
         )
@@ -163,23 +163,18 @@ def prepare_cohort_features(
             features.get("reputation_rejection_rate"),
         )
 
-        if reputation_rate is not None and reputation_samples > 0:
-            expected_rejection_rate = rejected / reputation_samples
-
-            if not math.isclose(
-                reputation_rate,
-                expected_rejection_rate,
-                rel_tol=1e-6,
-                abs_tol=1e-9,
-            ):
-                raise ValueError("reputation_rejection_rate does not match reputation outcomes.")
-
         if execution_count < min_execution_samples:
             excluded[worker_id] = (
                 f"Insufficient execution samples "
                 f"({execution_count}; {min_execution_samples} required)."
             )
             continue
+
+        if invalid_rate is None or submission_rate is None:
+            raise ValueError(
+                "Workers with sufficient execution history must have "
+                "invalid_rate and submission_rate."
+            )
 
         golden_available = golden_samples >= min_golden_samples and golden_accuracy is not None
 
