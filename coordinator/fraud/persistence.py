@@ -1,8 +1,11 @@
+"""Persistence services for immutable worker risk assessments."""
+
 import math
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
 
+from accounts.models import Worker
 from fraud.models import WorkerRiskAssessment
 
 
@@ -14,11 +17,18 @@ def _validate_integer(value, *, field, minimum, maximum=None):
         raise ValidationError(f"{field} is outside its permitted range.")
 
 
+def _is_finite_number(value):
+    try:
+        return math.isfinite(float(value))
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
 def _validate_probability(value, *, field):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValidationError(f"{field} must be numeric.")
 
-    if not math.isfinite(value) or not 0 <= value <= 1:
+    if not _is_finite_number(value) or not 0 <= value <= 1:
         raise ValidationError(f"{field} must be between 0 and 1.")
 
 
@@ -68,8 +78,13 @@ def save_worker_risk_assessment(
     Baseline scoring is mandatory. Anomaly detection is optional.
     This service never changes worker reputation, credits, or status.
     """
-    if worker.pk is None:
+    if worker is None or getattr(worker, "pk", None) is None:
         raise ValidationError("Worker must be saved before assessment.")
+
+    persisted_worker = Worker.objects.filter(pk=worker.pk).first()
+
+    if persisted_worker is None:
+        raise ValidationError("Worker does not exist.")
 
     if not isinstance(baseline, dict):
         raise ValidationError("baseline must be a dictionary.")
@@ -104,6 +119,8 @@ def save_worker_risk_assessment(
     if not isinstance(model_version, str) or not model_version.strip():
         raise ValidationError("model_version must be a non-empty string.")
 
+    model_version = model_version.strip()
+
     if len(model_version) > 100:
         raise ValidationError("model_version cannot exceed 100 characters.")
 
@@ -114,7 +131,8 @@ def save_worker_risk_assessment(
     if not isinstance(reasons, list):
         raise ValidationError("baseline reasons must be a list.")
 
-    _validate_json_value(reasons, field="reasons")
+    if not all(isinstance(reason, str) for reason in reasons):
+        raise ValidationError("Every baseline reason must be a string.")
 
     anomaly_score = None
     is_anomaly = None
@@ -128,9 +146,12 @@ def save_worker_risk_assessment(
         if (
             isinstance(anomaly_score, bool)
             or not isinstance(anomaly_score, (int, float))
-            or not math.isfinite(anomaly_score)
+            or not _is_finite_number(anomaly_score)
         ):
             raise ValidationError("anomaly_score must be a finite number.")
+
+        # Store a representable float in the model's FloatField.
+        anomaly_score = float(anomaly_score)
 
         is_anomaly = anomaly.get("is_anomaly")
 
@@ -138,7 +159,7 @@ def save_worker_risk_assessment(
             raise ValidationError("is_anomaly must be a boolean.")
 
     return WorkerRiskAssessment.objects.create(
-        worker=worker,
+        worker=persisted_worker,
         risk_score=baseline["risk_score"],
         risk_level=risk_level,
         anomaly_score=anomaly_score,

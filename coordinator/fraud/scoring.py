@@ -112,7 +112,8 @@ def calculate_worker_risk(features, policy=None):
     if not isinstance(features, dict):
         raise ValueError("features must be a dictionary.")
 
-    policy = _validate_policy(policy or DEFAULT_FRAUD_POLICY)
+    policy = DEFAULT_FRAUD_POLICY if policy is None else policy
+    policy = _validate_policy(policy)
 
     golden_samples = _validate_count(
         "golden_sample_size",
