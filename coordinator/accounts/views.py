@@ -1,3 +1,4 @@
+
 from rest_framework import status
 from rest_framework.authentication import BasicAuthentication, SessionAuthentication
 from rest_framework.permissions import IsAdminUser
@@ -20,6 +21,7 @@ class WorkerRegistrationView(APIView):
         BasicAuthentication,
     ]
     permission_classes = [IsAdminUser]
+    throttle_scope = "admin_register"
 
     def post(self, request):
         serializer = WorkerRegistrationSerializer(data=request.data)
