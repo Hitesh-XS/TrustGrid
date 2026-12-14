@@ -1029,3 +1029,198 @@ def test_inactive_owner_cannot_submit_directly(tg_worker, leased_task, tg_owner)
     stored_instance = TaskInstance.objects.get(pk=leased_task["instance_id"])
     assert stored_instance.status == TaskInstance.Status.LEASED
     assert stored_instance.result_payload is None
+
+
+@pytest.mark.django_db
+def test_expired_late_result_cannot_modify_completed_task(
+    tg_worker,
+    tg_worker_client,
+    leased_task,
+):
+
+    worker, _ = tg_worker
+    instance = TaskInstance.objects.get(
+        pk=leased_task["instance_id"],
+    )
+    task = Task.objects.get(pk=leased_task["task"].id)
+    job = Job.objects.get(pk=leased_task["job"].id)
+
+    # Complete the task through its normal submission path.
+    response = tg_worker_client.post(
+        f"/api/worker/tasks/{instance.id}/submit/",
+        {
+            "nonce": leased_task["nonce"],
+            "result": {"value": 30},
+        },
+        format="json",
+    )
+    assert response.status_code == 200
+
+    # Simulate an old expired instance attempting another submission.
+    # Preserve its terminal state and the already-decided task outcome.
+    instance.refresh_from_db()
+    task.refresh_from_db()
+    job.refresh_from_db()
+
+    original_result = instance.result_payload
+    original_task_status = task.status
+    original_job_status = job.status
+    original_balance = get_worker_credit_balance(worker)
+
+    assert original_task_status == Task.Status.COMPLETE
+    assert original_job_status == Job.Status.COMPLETE
+
+    # A completed instance cannot be submitted again.
+    late_response = tg_worker_client.post(
+        f"/api/worker/tasks/{instance.id}/submit/",
+        {
+            "nonce": leased_task["nonce"],
+            "result": {"value": 999},
+        },
+        format="json",
+    )
+
+    assert late_response.status_code == 409
+
+    instance.refresh_from_db()
+    task.refresh_from_db()
+    job.refresh_from_db()
+
+    assert instance.status == TaskInstance.Status.VALID
+    assert instance.result_payload == original_result
+    assert task.status == original_task_status
+    assert job.status == original_job_status
+    assert get_worker_credit_balance(worker) == original_balance
+
+
+@pytest.mark.django_db
+def test_expired_replica_cannot_modify_completed_task(
+    tg_owner,
+    tg_worker,
+    tg_worker_client,
+):
+    from datetime import timedelta
+
+    from accounts.services import create_worker
+    from django.utils import timezone
+    from rest_framework.test import APIClient
+    from validation.models import TaskValidation
+
+    worker1, _ = tg_worker
+    worker2, key2 = create_worker(tg_owner, "Late Result Worker 2")
+    worker3, key3 = create_worker(tg_owner, "Late Result Worker 3")
+
+    def make_client(key):
+        client = APIClient()
+        client.credentials(HTTP_AUTHORIZATION=f"Bearer {key}")
+        return client
+
+    client2 = make_client(key2)
+    client3 = make_client(key3)
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Late Replica Isolation Test",
+        task_count=1,
+        replication_factor=2,
+    )
+    task = Task.objects.create(
+        job=job,
+        sequence=0,
+        input_payload={"operation": "add", "values": [10, 20]},
+    )
+
+    # Worker 1 receives the original lease.
+    first_lease = tg_worker_client.post("/api/worker/tasks/lease/")
+
+    assert first_lease.status_code == 200
+    assert first_lease.data["task_id"] == task.id
+
+    first_instance = TaskInstance.objects.get(
+        pk=first_lease.data["instance_id"],
+    )
+
+    # Expire the original lease.
+    first_instance.lease_expires_at = timezone.now() - timedelta(seconds=1)
+    first_instance.save(update_fields=["lease_expires_at"])
+
+    # The next lease request processes the expired instance.
+    second_lease = client2.post("/api/worker/tasks/lease/")
+
+    assert second_lease.status_code == 200
+    assert second_lease.data["task_id"] == task.id
+
+    first_instance.refresh_from_db()
+    assert first_instance.status == TaskInstance.Status.EXPIRED
+
+    # Worker 3 receives the second replication slot.
+    third_lease = client3.post("/api/worker/tasks/lease/")
+
+    assert third_lease.status_code == 200
+    assert third_lease.data["task_id"] == task.id
+
+    # Both replacement workers submit agreeing results.
+    for client, lease in (
+        (client2, second_lease.data),
+        (client3, third_lease.data),
+    ):
+        response = client.post(
+            f"/api/worker/tasks/{lease['instance_id']}/submit/",
+            {
+                "nonce": lease["nonce"],
+                "result": {"value": 30},
+            },
+            format="json",
+        )
+        assert response.status_code == 200
+
+    task.refresh_from_db()
+    job.refresh_from_db()
+
+    validation = TaskValidation.objects.get(task=task)
+
+    assert task.status == Task.Status.COMPLETE
+    assert job.status == Job.Status.COMPLETE
+    assert validation.status == TaskValidation.Status.ACCEPTED
+    assert validation.accepted_result == {"value": 30}
+
+    original_task_status = task.status
+    original_job_status = job.status
+    original_terminal_count = job.terminal_task_count
+    original_failed_count = job.failed_task_count
+
+    original_credits = CreditTransaction.objects.filter(
+        task=task,
+    ).count()
+
+    # The expired worker submits a late, conflicting result.
+    late_response = tg_worker_client.post(
+        f"/api/worker/tasks/{first_instance.id}/submit/",
+        {
+            "nonce": first_lease.data["nonce"],
+            "result": {"value": 999},
+        },
+        format="json",
+    )
+
+    assert late_response.status_code == 410
+
+    # The late result must not alter the accepted decision.
+    first_instance.refresh_from_db()
+    task.refresh_from_db()
+    job.refresh_from_db()
+    validation.refresh_from_db()
+
+    assert first_instance.status == TaskInstance.Status.EXPIRED
+    assert first_instance.result_payload is None
+
+    assert task.status == original_task_status
+    assert job.status == original_job_status
+    assert job.terminal_task_count == original_terminal_count
+    assert job.failed_task_count == original_failed_count
+
+    assert validation.status == TaskValidation.Status.ACCEPTED
+    assert validation.accepted_result == {"value": 30}
+
+    assert CreditTransaction.objects.filter(task=task).count() == original_credits
+    assert get_worker_credit_balance(worker1) == 0

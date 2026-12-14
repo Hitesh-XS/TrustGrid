@@ -514,3 +514,74 @@ def test_scheduler_expires_only_one_bounded_batch(tg_owner):
     assert tasks[0].attempt_count == 2
     assert tasks[1].attempt_count == 1
     assert tasks[2].attempt_count == 1
+
+
+@pytest.mark.django_db
+def test_offline_recovery_processes_only_one_bounded_batch(
+    tg_owner,
+    tg_worker,
+):
+    from django.conf import settings
+
+    worker, _ = tg_worker
+
+    job = Job.objects.create(
+        owner=tg_owner,
+        name="Bounded Offline Recovery Job",
+        task_count=3,
+    )
+
+    tasks = [
+        Task.objects.create(
+            job=job,
+            sequence=index,
+            input_payload={"value": index},
+        )
+        for index in range(3)
+    ]
+
+    instances = [
+        TaskInstance.objects.create(
+            task=task,
+            worker=worker,
+            nonce_hash="a" * 64,
+            lease_expires_at=timezone.now() + timedelta(minutes=5),
+        )
+        for task in tasks
+    ]
+
+    worker.status = Worker.Status.OFFLINE
+    worker.save(update_fields=["status"])
+
+    batch_size = min(2, settings.TRUSTGRID_EXPIRY_BATCH_SIZE)
+
+    with override_settings(TRUSTGRID_EXPIRY_BATCH_SIZE=batch_size):
+        recovered = recover_offline_worker_tasks()
+
+    assert recovered == batch_size
+
+    expired_count = TaskInstance.objects.filter(
+        pk__in=[instance.pk for instance in instances],
+        status=TaskInstance.Status.EXPIRED,
+    ).count()
+
+    leased_count = TaskInstance.objects.filter(
+        pk__in=[instance.pk for instance in instances],
+        status=TaskInstance.Status.LEASED,
+    ).count()
+
+    assert expired_count == batch_size
+    assert leased_count == 3 - batch_size
+
+    with override_settings(TRUSTGRID_EXPIRY_BATCH_SIZE=batch_size):
+        recovered_again = recover_offline_worker_tasks()
+
+    assert recovered_again == 3 - batch_size
+
+    assert (
+        TaskInstance.objects.filter(
+            pk__in=[instance.pk for instance in instances],
+            status=TaskInstance.Status.EXPIRED,
+        ).count()
+        == 3
+    )

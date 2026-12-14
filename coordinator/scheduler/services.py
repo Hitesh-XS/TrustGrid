@@ -204,11 +204,17 @@ def settle_task_after_attempt_loss(task, now):
 def lease_next_task(worker):
     now = timezone.now()
 
-    if not Worker.objects.filter(
-        pk=worker.pk,
-        status=Worker.Status.ACTIVE,
-        owner__is_active=True,
-    ).exists():
+    worker = (
+        Worker.objects.select_for_update(of=("self",))
+        .filter(
+            pk=worker.pk,
+            status=Worker.Status.ACTIVE,
+            owner__is_active=True,
+        )
+        .first()
+    )
+
+    if worker is None:
         return None
 
     # Expire a bounded batch of overdue leases. skip_locked allows
@@ -417,11 +423,17 @@ def submit_task_result(*, worker, instance_id, nonce, result):
     Returns (instance, error_code).
     """
 
-    if not Worker.objects.filter(
-        pk=worker.pk,
-        status=Worker.Status.ACTIVE,
-        owner__is_active=True,
-    ).exists():
+    worker = (
+        Worker.objects.select_for_update(of=("self",))
+        .filter(
+            pk=worker.pk,
+            status=Worker.Status.ACTIVE,
+            owner__is_active=True,
+        )
+        .first()
+    )
+
+    if worker is None:
         return None, "worker_inactive"
 
     instance = (
@@ -702,16 +714,60 @@ def submit_task_result(*, worker, instance_id, nonce, result):
 @transaction.atomic
 def recover_offline_worker_tasks(now=None):
     """
-    Expire active task leases belonging to offline workers.
+    Expire a bounded batch of active task leases belonging to offline workers.
+
+    Lock workers before their task instances so heartbeat and recovery
+    serialize on the worker row.
 
     Return unfinished tasks to PENDING only when no other active
     or submitted attempt remains.
     """
     now = now or timezone.now()
 
+    batch_size = max(1, settings.TRUSTGRID_EXPIRY_BATCH_SIZE)
+
+    # Identify a bounded batch without acquiring lease locks yet.
+    candidate_instance_ids = list(
+        TaskInstance.objects.filter(
+            worker__status=Worker.Status.OFFLINE,
+            status__in=[
+                TaskInstance.Status.LEASED,
+                TaskInstance.Status.RUNNING,
+            ],
+        )
+        .order_by("id")
+        .values_list("id", flat=True)[:batch_size]
+    )
+
+    if not candidate_instance_ids:
+        return 0
+
+    # Lock the corresponding workers in deterministic order.
+    candidate_worker_ids = set(
+        TaskInstance.objects.filter(
+            pk__in=candidate_instance_ids,
+        ).values_list("worker_id", flat=True)
+    )
+
+    locked_worker_ids = list(
+        Worker.objects.select_for_update(of=("self",))
+        .filter(
+            pk__in=candidate_worker_ids,
+            status=Worker.Status.OFFLINE,
+        )
+        .order_by("pk")
+        .values_list("pk", flat=True)
+    )
+
+    if not locked_worker_ids:
+        return 0
+
+    # Recheck worker status after obtaining worker locks, then lock leases.
     offline_instances = list(
         TaskInstance.objects.select_for_update(of=("self",))
         .filter(
+            pk__in=candidate_instance_ids,
+            worker_id__in=locked_worker_ids,
             worker__status=Worker.Status.OFFLINE,
             status__in=[
                 TaskInstance.Status.LEASED,
@@ -732,6 +788,7 @@ def recover_offline_worker_tasks(now=None):
 
         affected_task_ids.add(instance.task_id)
 
+    # Lock affected tasks in deterministic order after locking leases.
     for task_id in sorted(affected_task_ids):
         task = Task.objects.select_for_update().filter(pk=task_id).first()
 

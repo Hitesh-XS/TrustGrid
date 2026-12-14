@@ -1,0 +1,94 @@
+﻿services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: trustgrid
+      POSTGRES_USER: trustgrid
+      POSTGRES_PASSWORD: ${TRUSTGRID_DB_PASSWORD:?Set TRUSTGRID_DB_PASSWORD}
+    volumes:
+      - trustgrid_production_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U trustgrid -d trustgrid"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - backend
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - trustgrid_production_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - backend
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      TRUSTGRID_ENV: production
+      TRUSTGRID_DEBUG: "false"
+      TRUSTGRID_SECRET_KEY: ${TRUSTGRID_SECRET_KEY:?Set TRUSTGRID_SECRET_KEY}
+      TRUSTGRID_ALLOWED_HOSTS: ${TRUSTGRID_ALLOWED_HOSTS:?Set TRUSTGRID_ALLOWED_HOSTS}
+      TRUSTGRID_DB_NAME: trustgrid
+      TRUSTGRID_DB_USER: trustgrid
+      TRUSTGRID_DB_PASSWORD: ${TRUSTGRID_DB_PASSWORD:?Set TRUSTGRID_DB_PASSWORD}
+      TRUSTGRID_DB_HOST: db
+      TRUSTGRID_DB_PORT: "5432"
+      TRUSTGRID_CACHE_URL: redis://redis:6379/1
+      TRUSTGRID_TRUST_PROXY: "true"
+      TRUSTGRID_HSTS_SECONDS: ${TRUSTGRID_HSTS_SECONDS:-0}
+      TRUSTGRID_GUNICORN_WORKERS: ${TRUSTGRID_GUNICORN_WORKERS:-3}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; r=urllib.request.Request('http://127.0.0.1:8000/health/', headers={'X-Forwarded-Proto':'https'}); urllib.request.urlopen(r, timeout=3)"
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 40s
+      retries: 3
+    networks:
+      - backend
+
+  nginx:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./docker/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TRUSTGRID_TLS_CERT_DIR:?Set TRUSTGRID_TLS_CERT_DIR}/fullchain.pem:/etc/nginx/certs/fullchain.pem:ro
+      - ${TRUSTGRID_TLS_CERT_DIR:?Set TRUSTGRID_TLS_CERT_DIR}/privkey.pem:/etc/nginx/certs/privkey.pem:ro
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - backend
+
+volumes:
+  trustgrid_production_postgres:
+  trustgrid_production_redis:
+
+networks:
+  backend:
+    driver: bridge
