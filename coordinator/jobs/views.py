@@ -1,3 +1,4 @@
+
 from rest_framework import status
 from rest_framework.authentication import BasicAuthentication, SessionAuthentication
 from rest_framework.permissions import IsAdminUser
@@ -11,6 +12,7 @@ from .services import create_job
 class JobCreateView(APIView):
     authentication_classes = [SessionAuthentication, BasicAuthentication]
     permission_classes = [IsAdminUser]
+    throttle_scope = "admin_job_create"
 
     def post(self, request):
         serializer = JobCreateSerializer(data=request.data)
