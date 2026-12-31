@@ -1,4 +1,4 @@
-"""WSGI configuration for TrustGrid."""
+
 
 import os
 
